@@ -1,0 +1,123 @@
+namespace atlas_policy
+
+@derive(std.Json)
+pub struct HostRec {
+    pub id: u64 = 0,
+    pub cpu: u64 = 0,
+    pub ram_mb: u64 = 0,
+    pub storage_gb: u64 = 0,
+    pub net_mbps: u64 = 0,
+    pub gpus: u64 = 0,
+    pub vram_mb: u64 = 0,
+    pub online: bool = true,
+    pub used_cpu: u64 = 0,
+    pub used_ram_mb: u64 = 0,
+    pub used_storage_gb: u64 = 0,
+    pub used_net_mbps: u64 = 0,
+    pub used_gpus: u64 = 0,
+    pub used_vram_mb: u64 = 0,
+    pub active_vms: u64 = 0,
+    pub free_cpu: u64 = 0,
+    pub free_ram_mb: u64 = 0,
+    pub free_storage_gb: u64 = 0,
+    pub free_net_mbps: u64 = 0,
+    pub free_gpus: u64 = 0,
+    pub free_vram_mb: u64 = 0,
+    pub numa_nodes: u64 = 1,
+}
+
+@derive(std.Json)
+pub struct VmRec {
+    pub id: u64 = 0,
+    pub host: Option<u64> = Option.None,
+    pub tenant: u64 = 0,
+    pub state: str = "",
+    pub billed_cpu: u64 = 0,
+    pub billed_ram_mb: u64 = 0,
+    pub req_cpu: u64 = 0,
+    pub req_ram_mb: u64 = 0,
+    pub storage_gb: u64 = 0,
+    pub net_mbps: u64 = 0,
+    pub gpus: u64 = 0,
+    pub vram_mb: u64 = 0,
+    pub cpu: u64 = 0,
+    pub ram_mb: u64 = 0,
+    pub numa_strict: bool = false,
+}
+
+@derive(std.Json)
+pub struct TenantRec {
+    pub id: u64 = 0,
+    pub quota_vcpu: u64 = 0,
+    pub quota_ram_mb: u64 = 0,
+    pub quota_storage_gb: u64 = 0,
+    pub quota_vms: u64 = 0,
+    pub used_vcpu: u64 = 0,
+    pub used_ram_mb: u64 = 0,
+    pub used_storage_gb: u64 = 0,
+    pub used_vms: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct ResRec {
+    pub id: u64 = 0,
+    pub host: u64 = 0,
+    pub vm: u64 = 0,
+    pub tenant: u64 = 0,
+    pub billed_cpu: u64 = 0,
+    pub billed_ram_mb: u64 = 0,
+    pub req_cpu: u64 = 0,
+    pub req_ram_mb: u64 = 0,
+    pub storage_gb: u64 = 0,
+    pub net_mbps: u64 = 0,
+    pub gpus: u64 = 0,
+    pub vram_mb: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct MigRec {
+    pub vm: u64 = 0,
+    pub from: u64 = 0,
+    pub to: u64 = 0,
+    pub phase: str = "",
+}
+
+@derive(std.Json)
+pub struct Req {
+    pub v: u64 = 0,
+    pub op: str = "",
+    pub now_ms: u64 = 0,
+    pub hosts: Vec<HostRec> = [],
+    pub vms: Vec<VmRec> = [],
+    pub tenants: Vec<TenantRec> = [],
+    pub reservations: Vec<ResRec> = [],
+    pub migrations: Vec<MigRec> = [],
+    pub host: HostRec = HostRec {},
+    pub vm: VmRec = VmRec {},
+    pub tenant: Option<TenantRec> = Option.None,
+}
+
+@derive(std.Json)
+pub struct Checked {
+    pub hosts: u64 = 0,
+    pub vms: u64 = 0,
+    pub tenants: u64 = 0,
+    pub reservations: u64 = 0,
+    pub migrations: u64 = 0,
+    pub violations: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Resp {
+    pub v: u64 = 1,
+    pub ok: bool = false,
+    pub op: str = "",
+    pub violations: Vec<str> = [],
+    pub digest: str = "",
+    pub checked: Checked = Checked {},
+    pub proved: bool = false,
+    pub states: u64 = 0,
+    pub edges: u64 = 0,
+    pub note: str = "",
+    pub error: str = "",
+}

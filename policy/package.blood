@@ -1,0 +1,6 @@
+Package {
+    name: "atlas_policy"
+    version: "0.1.0"
+    entry: "atlas_policy.main"
+    deps: [Dep { name: "verify", source: .Blood }]
+}

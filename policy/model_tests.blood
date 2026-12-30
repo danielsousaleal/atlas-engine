@@ -1,0 +1,63 @@
+namespace atlas_policy.tests
+
+test "the reduced atlas model proves every invariant exhaustively" {
+    let sp = verify.spec<atlas_policy.AtlasModel, atlas_policy.AtlasState, atlas_policy.AtlasAct>(atlas_policy.AtlasModel {})
+    let found = sp.try_explore(.{ name: "atlas-core" })
+    let assert .Proved { stats: .Graph { states, edges, .. } } = found.verdict
+    assert states > 0u64
+    assert edges > states
+}
+
+test "the deliberately broken model is caught by the checker and by the mutation gate" {
+    let found = verify.spec<atlas_policy.BrokenModel2, atlas_policy.AtlasState, atlas_policy.AtlasAct>(atlas_policy.BrokenModel2 {}).try_explore(.{ name: "atlas-broken" })
+    let proof = found.verdict
+    assert proof is verify.Proof.Violated { .. }
+    verify.breaks("atlas-broken", proof.clone(), .{}).assert_caught()
+    let assert .Violated { .. } = proof
+}
+
+test "a sound model survives the mutation gate" {
+    let found = verify.spec<atlas_policy.AtlasModel, atlas_policy.AtlasState, atlas_policy.AtlasAct>(atlas_policy.AtlasModel {}).try_explore(.{ name: "atlas-core" })
+    let verdict = verify.breaks("atlas-sound", found.verdict, .{})
+    assert match verdict {
+        verify.BreakVerdict.Survived { kind, .. } => kind is verify.SurvivedKind.Proved,
+        _ => false,
+    }
+}
+
+test "state helpers keep host usage consistent" {
+    let s = atlas_policy.AtlasState { v0: atlas_policy.VM_H0, v1: atlas_policy.VM_RES_H1, v2: atlas_policy.VM_ABSENT }
+    assert atlas_policy.usage(s, 0u8) == 2u64
+    assert atlas_policy.usage(s, 1u8) == 1u64
+    assert atlas_policy.present_count(s) == 2u64
+    let moved = atlas_policy.with_code(s, 1u8, atlas_policy.VM_H1)
+    assert atlas_policy.usage(moved, 0u8) == 1u64
+    assert atlas_policy.usage(moved, 1u8) == 1u64
+}
+
+test "illegal transitions are rejected without changing the state" {
+    let s = atlas_policy.AtlasState { v0: atlas_policy.VM_ABSENT, v1: atlas_policy.VM_ABSENT, v2: atlas_policy.VM_ABSENT }
+    assert atlas_policy.atlas_step(s, atlas_policy.AtlasAct.DeleteVm { which: 0u8 }) is Option.None
+    assert atlas_policy.atlas_step(s, atlas_policy.AtlasAct.Commit { which: 0u8 }) is Option.None
+    assert atlas_policy.atlas_step(s, atlas_policy.AtlasAct.Cleanup { which: 0u8 }) is Option.None
+    assert atlas_policy.atlas_step(s, atlas_policy.AtlasAct.Abort { which: 0u8 }) is Option.None
+    assert atlas_policy.atlas_step(s, atlas_policy.AtlasAct.Reserve { which: 0u8, to: 1u8 }) is Option.None
+    assert atlas_policy.atlas_step(s, atlas_policy.AtlasAct.RejectedNoop) is Option.None
+    let two = atlas_policy.AtlasState { v0: atlas_policy.VM_H0, v1: atlas_policy.VM_H1, v2: atlas_policy.VM_ABSENT }
+    assert atlas_policy.atlas_step(two, atlas_policy.AtlasAct.CreateVm { which: 2u8, host: 0u8 }) is Option.None
+    let full = atlas_policy.AtlasState { v0: atlas_policy.VM_H0, v1: atlas_policy.VM_H0, v2: atlas_policy.VM_ABSENT }
+    assert atlas_policy.atlas_step(full, atlas_policy.AtlasAct.Reserve { which: 0u8, to: 1u8 }) is Option.Some { value: atlas_policy.AtlasState { v0: atlas_policy.VM_RES_H1, v1: atlas_policy.VM_H0, v2: atlas_policy.VM_ABSENT } }
+    assert atlas_policy.usage(atlas_policy.AtlasState { v0: atlas_policy.VM_RES_H1, v1: atlas_policy.VM_H0, v2: atlas_policy.VM_ABSENT }, 1u8) == 1u64
+}
+
+test "a committed migration keeps the source reservation until cleanup" {
+    let reserved = atlas_policy.AtlasState { v0: atlas_policy.VM_RES_H1, v1: atlas_policy.VM_ABSENT, v2: atlas_policy.VM_ABSENT }
+    let committed = atlas_policy.atlas_step(reserved, atlas_policy.AtlasAct.Commit { which: 0u8 }) ?? reserved
+    assert committed.v0 == atlas_policy.VM_COM_H1
+    assert atlas_policy.usage(committed, 0u8) == 1u64
+    assert atlas_policy.usage(committed, 1u8) == 1u64
+    let cleaned = atlas_policy.atlas_step(committed, atlas_policy.AtlasAct.Cleanup { which: 0u8 }) ?? committed
+    assert cleaned.v0 == atlas_policy.VM_H1
+    assert atlas_policy.usage(cleaned, 0u8) == 0u64
+    assert atlas_policy.usage(cleaned, 1u8) == 1u64
+}

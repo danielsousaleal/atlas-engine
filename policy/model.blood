@@ -1,0 +1,276 @@
+namespace atlas_policy
+
+// Reduced ATLAS model for model checking.
+// Bounds (explicit): 2 hosts (h0, h1), 3 VM slots (v0..v2), host capacity 2 units per
+// host, tenant quota 2 VMs, 1 unit per VM on each host it occupies.
+// VM codes: 0 absent, 1 active on h0, 2 active on h1, 3 reserved h1 (source h0),
+// 4 committed h1 (source h0 still held), 5 reserved h0 (source h1),
+// 6 committed h0 (source h1), 7 lost (broken models), 8 active on both hosts (broken).
+pub const VM_ABSENT: u8 = 0
+pub const VM_H0: u8 = 1
+pub const VM_H1: u8 = 2
+pub const VM_RES_H1: u8 = 3
+pub const VM_COM_H1: u8 = 4
+pub const VM_RES_H0: u8 = 5
+pub const VM_COM_H0: u8 = 6
+pub const VM_LOST: u8 = 7
+pub const VM_BOTH: u8 = 8
+pub const HOST_CAP: u64 = 2
+pub const TENANT_QUOTA_VMS: u64 = 2
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct AtlasState {
+    pub v0: u8,
+    pub v1: u8,
+    pub v2: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum AtlasAct {
+    CreateVm { which: u8, host: u8 },
+    DeleteVm { which: u8 },
+    Reserve { which: u8, to: u8 },
+    Commit { which: u8 },
+    Cleanup { which: u8 },
+    Abort { which: u8 },
+    RejectedNoop,
+}
+
+@derive(Copy)
+pub struct AtlasModel {}
+
+@derive(Copy)
+pub struct BrokenAtlasModel {}
+
+pub fn code_of(s: AtlasState, which: u8) -> u8 {
+    if which == 0u8 {
+        s.v0
+    } else if which == 1u8 {
+        s.v1
+    } else {
+        s.v2
+    }
+}
+
+pub fn with_code(s: AtlasState, which: u8, c: u8) -> AtlasState {
+    if which == 0u8 {
+        AtlasState { v0: c, v1: s.v1, v2: s.v2 }
+    } else if which == 1u8 {
+        AtlasState { v0: s.v0, v1: c, v2: s.v2 }
+    } else {
+        AtlasState { v0: s.v0, v1: s.v1, v2: c }
+    }
+}
+
+pub fn present_count(s: AtlasState) -> u64 {
+    let n: u64 = 0
+    if s.v0 != 0u8 { n = n + 1u64 }
+    if s.v1 != 0u8 { n = n + 1u64 }
+    if s.v2 != 0u8 { n = n + 1u64 }
+    n
+}
+
+pub fn vm_use(code: u8, host: u8) -> u64 {
+    match (code) {
+        VM_ABSENT => 0u64,
+        VM_H0 => if host == 0u8 { 1u64 } else { 0u64 },
+        VM_H1 => if host == 1u8 { 1u64 } else { 0u64 },
+        VM_RES_H1 => 1u64,
+        VM_COM_H1 => 1u64,
+        VM_RES_H0 => 1u64,
+        VM_COM_H0 => 1u64,
+        VM_LOST => 0u64,
+        VM_BOTH => 1u64,
+        _ => 0u64,
+    }
+}
+
+pub fn usage(s: AtlasState, host: u8) -> u64 {
+    vm_use(s.v0, host) + vm_use(s.v1, host) + vm_use(s.v2, host)
+}
+
+pub fn atlas_act_name(a: AtlasAct) -> str {
+    match (a) {
+        AtlasAct.CreateVm { which, host } => "create v${which} on h${host}",
+        AtlasAct.DeleteVm { which } => "delete v${which}",
+        AtlasAct.Reserve { which, to } => "reserve v${which} -> h${to}",
+        AtlasAct.Commit { which } => "commit v${which}",
+        AtlasAct.Cleanup { which } => "cleanup v${which}",
+        AtlasAct.Abort { which } => "abort v${which}",
+        AtlasAct.RejectedNoop => "rejected noop",
+    }
+}
+
+pub fn atlas_step(s: AtlasState, a: AtlasAct) -> Option<AtlasState> {
+    match (a) {
+        AtlasAct.CreateVm { which, host } => {
+            let c = code_of(s, which)
+            if c != VM_ABSENT {
+                Option.None
+            } else if present_count(s) >= TENANT_QUOTA_VMS {
+                Option.None
+            } else if usage(s, host) + 1u64 > HOST_CAP {
+                Option.None
+            } else {
+                Option.Some { value: with_code(s, which, if host == 0u8 { VM_H0 } else { VM_H1 }) }
+            }
+        },
+        AtlasAct.DeleteVm { which } => {
+            let c = code_of(s, which)
+            if c == VM_H0 || c == VM_H1 {
+                Option.Some { value: with_code(s, which, VM_ABSENT) }
+            } else {
+                Option.None
+            }
+        },
+        AtlasAct.Reserve { which, to } => {
+            let c = code_of(s, which)
+            let src: u8 = if c == VM_H0 { 0u8 } else if c == VM_H1 { 1u8 } else { 9u8 }
+            if src == 9u8 || to == src {
+                Option.None
+            } else if usage(s, to) + 1u64 > HOST_CAP {
+                Option.None
+            } else {
+                Option.Some { value: with_code(s, which, if to == 1u8 { VM_RES_H1 } else { VM_RES_H0 }) }
+            }
+        },
+        AtlasAct.Commit { which } => {
+            let c = code_of(s, which)
+            if c == VM_RES_H1 {
+                Option.Some { value: with_code(s, which, VM_COM_H1) }
+            } else if c == VM_RES_H0 {
+                Option.Some { value: with_code(s, which, VM_COM_H0) }
+            } else {
+                Option.None
+            }
+        },
+        AtlasAct.Cleanup { which } => {
+            let c = code_of(s, which)
+            if c == VM_COM_H1 {
+                Option.Some { value: with_code(s, which, VM_H1) }
+            } else if c == VM_COM_H0 {
+                Option.Some { value: with_code(s, which, VM_H0) }
+            } else {
+                Option.None
+            }
+        },
+        AtlasAct.Abort { which } => {
+            let c = code_of(s, which)
+            if c == VM_RES_H1 {
+                Option.Some { value: with_code(s, which, VM_H0) }
+            } else if c == VM_RES_H0 {
+                Option.Some { value: with_code(s, which, VM_H1) }
+            } else if c == VM_COM_H1 {
+                Option.Some { value: with_code(s, which, VM_H1) }
+            } else if c == VM_COM_H0 {
+                Option.Some { value: with_code(s, which, VM_H0) }
+            } else {
+                Option.None
+            }
+        },
+        AtlasAct.RejectedNoop => Option.None,
+    }
+}
+
+pub fn atlas_check(s: AtlasState, mut broken: Vec<verify.FailureId>) {
+    if usage(s, 0u8) > HOST_CAP || usage(s, 1u8) > HOST_CAP {
+        broken.push(verify.FailureId.invariant("host-capacity", verify.FailureKind.Custom("atlas-resource-double-booking")))
+    }
+    if s.v0 == VM_LOST || s.v1 == VM_LOST || s.v2 == VM_LOST {
+        broken.push(verify.FailureId.invariant("no-lost-vm", verify.FailureKind.Custom("atlas-migration-lost-vm")))
+    }
+    if s.v0 == VM_BOTH || s.v1 == VM_BOTH || s.v2 == VM_BOTH {
+        broken.push(verify.FailureId.invariant("single-host", verify.FailureKind.Custom("atlas-vm-on-two-hosts")))
+    }
+    if present_count(s) > TENANT_QUOTA_VMS {
+        broken.push(verify.FailureId.invariant("tenant-quota", verify.FailureKind.Custom("atlas-tenant-quota")))
+    }
+}
+
+impl verify.Named<AtlasAct> for AtlasModel {
+    fn action_name(_m: Self, a: AtlasAct) -> str { atlas_act_name(a) }
+}
+
+impl verify.Named<AtlasAct> for BrokenAtlasModel {
+    fn action_name(_m: Self, a: AtlasAct) -> str { atlas_act_name(a) }
+}
+
+pub fn atlas_actions(mut out: Vec<AtlasAct>) {
+    for w: u8 in 0..3u8 {
+        out.push(AtlasAct.CreateVm { which: w, host: 0u8 })
+        out.push(AtlasAct.CreateVm { which: w, host: 1u8 })
+        out.push(AtlasAct.DeleteVm { which: w })
+        out.push(AtlasAct.Reserve { which: w, to: 0u8 })
+        out.push(AtlasAct.Reserve { which: w, to: 1u8 })
+        out.push(AtlasAct.Commit { which: w })
+        out.push(AtlasAct.Cleanup { which: w })
+        out.push(AtlasAct.Abort { which: w })
+    }
+    out.push(AtlasAct.RejectedNoop)
+}
+
+impl verify.Model<AtlasState, AtlasAct> for AtlasModel {
+    fn init(_m: Self, mut out: Vec<AtlasState>) {
+        out.push(AtlasState { v0: 0u8, v1: 0u8, v2: 0u8 })
+    }
+    fn actions(_m: Self, _s: AtlasState, mut out: Vec<AtlasAct>) { atlas_actions(mut out) }
+    fn step(_m: Self, s: AtlasState, a: AtlasAct) -> Option<AtlasState> { atlas_step(s, a) }
+    fn check(_m: Self, s: AtlasState, mut broken: Vec<verify.FailureId>) { atlas_check(s, mut broken) }
+}
+
+/// A deliberately broken model: CreateVm ignores capacity and quota, and Abort after
+/// Commit loses the VM. The checker must catch it.
+@derive(Copy)
+pub struct BrokenModel2 {}
+
+pub fn broken_step(s: AtlasState, a: AtlasAct) -> Option<AtlasState> {
+    match (a) {
+        AtlasAct.CreateVm { which, host } => {
+            if code_of(s, which) != VM_ABSENT {
+                Option.None
+            } else {
+                Option.Some { value: with_code(s, which, if host == 0u8 { VM_H0 } else { VM_H1 }) }
+            }
+        },
+        AtlasAct.Abort { which } => {
+            let c = code_of(s, which)
+            if c == VM_COM_H1 || c == VM_COM_H0 {
+                Option.Some { value: with_code(s, which, VM_LOST) }
+            } else {
+                atlas_step(s, a)
+            }
+        },
+        _ => atlas_step(s, a),
+    }
+}
+
+impl verify.Named<AtlasAct> for BrokenModel2 {
+    fn action_name(_m: Self, a: AtlasAct) -> str { atlas_act_name(a) }
+}
+
+impl verify.Model<AtlasState, AtlasAct> for BrokenModel2 {
+    fn init(_m: Self, mut out: Vec<AtlasState>) {
+        out.push(AtlasState { v0: 0u8, v1: 0u8, v2: 0u8 })
+    }
+    fn actions(_m: Self, _s: AtlasState, mut out: Vec<AtlasAct>) { atlas_actions(mut out) }
+    fn step(_m: Self, s: AtlasState, a: AtlasAct) -> Option<AtlasState> { broken_step(s, a) }
+    fn check(_m: Self, s: AtlasState, mut broken: Vec<verify.FailureId>) { atlas_check(s, mut broken) }
+}
+
+pub struct VerifyOutcome {
+    pub proved: bool,
+    pub states: u64,
+    pub edges: u64,
+    pub note: str,
+}
+
+pub fn atlas_verify() -> VerifyOutcome {
+    let sp = verify.spec<AtlasModel, AtlasState, AtlasAct>(AtlasModel {})
+    let found = sp.try_explore(.{ name: "atlas-core" })
+    match (found.verdict) {
+        .Proved { stats: .Graph { states, edges, .. } } => VerifyOutcome { proved: true, states: states, edges: edges, note: "proved" },
+        .Bounded { states, edges, .. } => VerifyOutcome { proved: false, states: states, edges: edges, note: "bounded" },
+        .Violated { .. } => VerifyOutcome { proved: false, states: 0u64, edges: 0u64, note: "violated" },
+        _ => VerifyOutcome { proved: false, states: 0u64, edges: 0u64, note: "unknown" },
+    }
+}

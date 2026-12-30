@@ -1,0 +1,8 @@
+[package]
+name = "atlas-api"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+atlas-core = { path = "../core" }
+atlas-bindings = { path = "../bindings" }

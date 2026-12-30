@@ -1,0 +1,10 @@
+target/
+allocator/build/
+optimizer/build/
+*.o
+*.a
+*.so
+policy/build/
+policy/.blood-db/
+data/
+/tmp/

@@ -1,0 +1,11 @@
+[package]
+name = "atlas-acceptance"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+atlas-core = { path = "../core" }
+atlas-api = { path = "../api" }
+atlas-simulator = { path = "../simulator" }
+atlas-benchmarks = { path = "../benchmarks" }
+atlas-bindings = { path = "../bindings" }

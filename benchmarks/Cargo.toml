@@ -1,0 +1,9 @@
+[package]
+name = "atlas-benchmarks"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+atlas-core = { path = "../core" }
+atlas-bindings = { path = "../bindings" }
+atlas-simulator = { path = "../simulator" }
