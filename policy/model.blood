@@ -1,276 +1,363 @@
-namespace atlas_policy
+namespace atlas.policy
 
-// Reduced ATLAS model for model checking.
-// Bounds (explicit): 2 hosts (h0, h1), 3 VM slots (v0..v2), host capacity 2 units per
-// host, tenant quota 2 VMs, 1 unit per VM on each host it occupies.
-// VM codes: 0 absent, 1 active on h0, 2 active on h1, 3 reserved h1 (source h0),
-// 4 committed h1 (source h0 still held), 5 reserved h0 (source h1),
-// 6 committed h0 (source h1), 7 lost (broken models), 8 active on both hosts (broken).
-pub const VM_ABSENT: u8 = 0
-pub const VM_H0: u8 = 1
-pub const VM_H1: u8 = 2
-pub const VM_RES_H1: u8 = 3
-pub const VM_COM_H1: u8 = 4
-pub const VM_RES_H0: u8 = 5
-pub const VM_COM_H0: u8 = 6
-pub const VM_LOST: u8 = 7
-pub const VM_BOTH: u8 = 8
-pub const HOST_CAP: u64 = 2
-pub const TENANT_QUOTA_VMS: u64 = 2
+@derive(Copy, Eq, Ord, Hash)
+pub enum MigBug {
+    None,
+    DoubleActiveCommit,
+    LoseVmOnAbort,
+    LeakReservationAfterCommit,
+    LoseVmOnRecover,
+}
 
-@derive(Eq, Ord, Hash, Copy)
-pub struct AtlasState {
+@derive(Copy, Eq, Ord, Hash)
+pub struct MigAct {
+    pub kind: u8,
+    pub which: u8,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct MigState {
     pub v0: u8,
+    pub r0: u8,
+    pub p0: u8,
+    pub ex0: bool,
     pub v1: u8,
-    pub v2: u8,
-}
-
-@derive(Eq, Ord, Hash, Copy)
-pub enum AtlasAct {
-    CreateVm { which: u8, host: u8 },
-    DeleteVm { which: u8 },
-    Reserve { which: u8, to: u8 },
-    Commit { which: u8 },
-    Cleanup { which: u8 },
-    Abort { which: u8 },
-    RejectedNoop,
+    pub r1: u8,
+    pub p1: u8,
+    pub ex1: bool,
 }
 
 @derive(Copy)
-pub struct AtlasModel {}
-
-@derive(Copy)
-pub struct BrokenAtlasModel {}
-
-pub fn code_of(s: AtlasState, which: u8) -> u8 {
-    if which == 0u8 {
-        s.v0
-    } else if which == 1u8 {
-        s.v1
-    } else {
-        s.v2
-    }
+pub struct MigModel {
+    pub bug: MigBug,
 }
 
-pub fn with_code(s: AtlasState, which: u8, c: u8) -> AtlasState {
-    if which == 0u8 {
-        AtlasState { v0: c, v1: s.v1, v2: s.v2 }
-    } else if which == 1u8 {
-        AtlasState { v0: s.v0, v1: c, v2: s.v2 }
-    } else {
-        AtlasState { v0: s.v0, v1: s.v1, v2: c }
-    }
+priv fn mig_violation(op: str, why: str) -> verify.FailureId {
+    verify.FailureId.invariant(op, verify.FailureKind.Custom(why.clone()))
 }
 
-pub fn present_count(s: AtlasState) -> u64 {
+priv fn popcount2(v: u8) -> u64 {
     let n: u64 = 0
-    if s.v0 != 0u8 { n = n + 1u64 }
-    if s.v1 != 0u8 { n = n + 1u64 }
-    if s.v2 != 0u8 { n = n + 1u64 }
+    if (v & 1) != 0 { n += 1 }
+    if (v & 2) != 0 { n += 1 }
     n
 }
 
-pub fn vm_use(code: u8, host: u8) -> u64 {
-    match (code) {
-        VM_ABSENT => 0u64,
-        VM_H0 => if host == 0u8 { 1u64 } else { 0u64 },
-        VM_H1 => if host == 1u8 { 1u64 } else { 0u64 },
-        VM_RES_H1 => 1u64,
-        VM_COM_H1 => 1u64,
-        VM_RES_H0 => 1u64,
-        VM_COM_H0 => 1u64,
-        VM_LOST => 0u64,
-        VM_BOTH => 1u64,
-        _ => 0u64,
+pub fn mig_host_usage(s: MigState, host: u8) -> u64 {
+    let bit: u8 = if host == 0 { 1 } else { 2 }
+    let used: u64 = 0
+    if s.ex0 && (s.v0 & bit) != 0 { used += 1 }
+    if s.ex1 && (s.v1 & bit) != 0 { used += 1 }
+    if s.ex0 && (s.r0 & bit) != 0 { used += 1 }
+    if s.ex1 && (s.r1 & bit) != 0 { used += 1 }
+    used
+}
+
+priv fn mig_target_of(v: u8) -> u8 {
+    if v == 1 { 2 } else if v == 2 { 1 } else { 0 }
+}
+
+priv fn mig_get_v(s: MigState, which: u8) -> u8 {
+    if which == 0 { s.v0 } else { s.v1 }
+}
+
+priv fn mig_get_r(s: MigState, which: u8) -> u8 {
+    if which == 0 { s.r0 } else { s.r1 }
+}
+
+priv fn mig_get_p(s: MigState, which: u8) -> u8 {
+    if which == 0 { s.p0 } else { s.p1 }
+}
+
+priv fn mig_get_ex(s: MigState, which: u8) -> bool {
+    if which == 0 { s.ex0 } else { s.ex1 }
+}
+
+priv fn mig_set(mut n: MigState, which: u8, v: u8, r: u8, p: u8, ex: bool) {
+    if which == 0 {
+        n.v0 = v
+        n.r0 = r
+        n.p0 = p
+        n.ex0 = ex
+    } else {
+        n.v1 = v
+        n.r1 = r
+        n.p1 = p
+        n.ex1 = ex
     }
 }
 
-pub fn usage(s: AtlasState, host: u8) -> u64 {
-    vm_use(s.v0, host) + vm_use(s.v1, host) + vm_use(s.v2, host)
+priv fn mig_can_create(s: MigState) -> bool {
+    mig_host_usage(s, 0) < 2 || mig_host_usage(s, 1) < 2
 }
 
-pub fn atlas_act_name(a: AtlasAct) -> str {
-    match (a) {
-        AtlasAct.CreateVm { which, host } => "create v${which} on h${host}",
-        AtlasAct.DeleteVm { which } => "delete v${which}",
-        AtlasAct.Reserve { which, to } => "reserve v${which} -> h${to}",
-        AtlasAct.Commit { which } => "commit v${which}",
-        AtlasAct.Cleanup { which } => "cleanup v${which}",
-        AtlasAct.Abort { which } => "abort v${which}",
-        AtlasAct.RejectedNoop => "rejected noop",
-    }
+priv fn mig_create_host(s: MigState) -> u8 {
+    if mig_host_usage(s, 0) < 2 { 1 } else { 2 }
 }
 
-pub fn atlas_step(s: AtlasState, a: AtlasAct) -> Option<AtlasState> {
-    match (a) {
-        AtlasAct.CreateVm { which, host } => {
-            let c = code_of(s, which)
-            if c != VM_ABSENT {
-                Option.None
-            } else if present_count(s) >= TENANT_QUOTA_VMS {
-                Option.None
-            } else if usage(s, host) + 1u64 > HOST_CAP {
-                Option.None
+priv fn mig_action_legal(m: MigModel, s: MigState, a: MigAct) -> bool {
+    let v = mig_get_v(s, a.which)
+    let r = mig_get_r(s, a.which)
+    let p = mig_get_p(s, a.which)
+    let ex = mig_get_ex(s, a.which)
+    match a.kind {
+        0 => if ex { true } else { mig_can_create(s) },
+        1 => ex,
+        2 => ex && p == 0 && popcount2(v) == 1,
+        3 => {
+            if ex && p == 1 && r == 0 && popcount2(v) == 1 {
+                let target = mig_target_of(v)
+                let th: u8 = if target == 1 { 0 } else { 1 }
+                mig_host_usage(s, th) < 2
             } else {
-                Option.Some { value: with_code(s, which, if host == 0u8 { VM_H0 } else { VM_H1 }) }
+                false
             }
         },
-        AtlasAct.DeleteVm { which } => {
-            let c = code_of(s, which)
-            if c == VM_H0 || c == VM_H1 {
-                Option.Some { value: with_code(s, which, VM_ABSENT) }
-            } else {
-                Option.None
-            }
+        4 => ex && p == 2 && r != 0,
+        5 => ex && p == 3 && r != 0,
+        6 => ex && p == 4,
+        7 => ex && p >= 1 && p <= 3,
+        8 => ex && p >= 1 && p <= 4,
+        _ => false,
+    }
+}
+
+priv fn mig_step(m: MigModel, s: MigState, a: MigAct) -> Option<MigState> {
+    let n = s
+    let which = a.which
+    let v = mig_get_v(s, which)
+    let r = mig_get_r(s, which)
+    let p = mig_get_p(s, which)
+    let ex = mig_get_ex(s, which)
+    match a.kind {
+        0 => {
+            if ex { return .Some(s) }
+            if !mig_can_create(s) { return .None }
+            let bit = mig_create_host(s)
+            mig_set(mut n, which, bit, 0, 0, true)
+            .Some(n)
         },
-        AtlasAct.Reserve { which, to } => {
-            let c = code_of(s, which)
-            let src: u8 = if c == VM_H0 { 0u8 } else if c == VM_H1 { 1u8 } else { 9u8 }
-            if src == 9u8 || to == src {
-                Option.None
-            } else if usage(s, to) + 1u64 > HOST_CAP {
-                Option.None
-            } else {
-                Option.Some { value: with_code(s, which, if to == 1u8 { VM_RES_H1 } else { VM_RES_H0 }) }
-            }
+        1 => {
+            if !ex { return .Some(s) }
+            mig_set(mut n, which, 0, 0, 0, false)
+            .Some(n)
         },
-        AtlasAct.Commit { which } => {
-            let c = code_of(s, which)
-            if c == VM_RES_H1 {
-                Option.Some { value: with_code(s, which, VM_COM_H1) }
-            } else if c == VM_RES_H0 {
-                Option.Some { value: with_code(s, which, VM_COM_H0) }
-            } else {
-                Option.None
-            }
+        2 => {
+            if !ex || p != 0 || popcount2(v) != 1 { return .None }
+            mig_set(mut n, which, v, 0, 1, ex)
+            .Some(n)
         },
-        AtlasAct.Cleanup { which } => {
-            let c = code_of(s, which)
-            if c == VM_COM_H1 {
-                Option.Some { value: with_code(s, which, VM_H1) }
-            } else if c == VM_COM_H0 {
-                Option.Some { value: with_code(s, which, VM_H0) }
-            } else {
-                Option.None
-            }
+        3 => {
+            if !ex || p != 1 || r != 0 || popcount2(v) != 1 { return .None }
+            let target = mig_target_of(v)
+            let th: u8 = if target == 1 { 0 } else { 1 }
+            if mig_host_usage(s, th) >= 2 { return .None }
+            mig_set(mut n, which, v, target, 2, ex)
+            .Some(n)
         },
-        AtlasAct.Abort { which } => {
-            let c = code_of(s, which)
-            if c == VM_RES_H1 {
-                Option.Some { value: with_code(s, which, VM_H0) }
-            } else if c == VM_RES_H0 {
-                Option.Some { value: with_code(s, which, VM_H1) }
-            } else if c == VM_COM_H1 {
-                Option.Some { value: with_code(s, which, VM_H1) }
-            } else if c == VM_COM_H0 {
-                Option.Some { value: with_code(s, which, VM_H0) }
-            } else {
-                Option.None
-            }
+        4 => {
+            if !ex || p != 2 || r == 0 { return .None }
+            mig_set(mut n, which, v, r, 3, ex)
+            .Some(n)
         },
-        AtlasAct.RejectedNoop => Option.None,
+        5 => {
+            if !ex || p != 3 || r == 0 { return .None }
+            if m.bug is .DoubleActiveCommit {
+                mig_set(mut n, which, v | r, 0, 4, ex)
+            } else if m.bug is .LeakReservationAfterCommit {
+                mig_set(mut n, which, r, r, 4, ex)
+            } else {
+                mig_set(mut n, which, r, 0, 4, ex)
+            }
+            .Some(n)
+        },
+        6 => {
+            if !ex || p != 4 { return .None }
+            mig_set(mut n, which, v, 0, 0, ex)
+            .Some(n)
+        },
+        7 => {
+            if !ex || p < 1 || p > 3 { return .None }
+            if m.bug is .LoseVmOnAbort {
+                mig_set(mut n, which, 0, 0, 0, ex)
+            } else {
+                mig_set(mut n, which, v, 0, 0, ex)
+            }
+            .Some(n)
+        },
+        8 => {
+            if !ex || p < 1 || p > 4 { return .None }
+            if m.bug is .LoseVmOnRecover && p == 4 {
+                mig_set(mut n, which, 0, 0, 0, ex)
+            } else {
+                mig_set(mut n, which, v, 0, 0, ex)
+            }
+            .Some(n)
+        },
+        _ => .None,
     }
 }
 
-pub fn atlas_check(s: AtlasState, mut broken: Vec<verify.FailureId>) {
-    if usage(s, 0u8) > HOST_CAP || usage(s, 1u8) > HOST_CAP {
-        broken.push(verify.FailureId.invariant("host-capacity", verify.FailureKind.Custom("atlas-resource-double-booking")))
+priv fn mig_check_vm(s: MigState, v: u8, r: u8, p: u8, ex: bool, mut broken: Vec<verify.FailureId>) {
+    if ex {
+        if popcount2(v) == 2 {
+            broken.push(mig_violation("migration", "vm.double_active"))
+        }
+        if v == 0 {
+            broken.push(mig_violation("migration", "vm.lost"))
+        }
+        if v == 3 || v == 0 || v > 3 {
+            let _ = v
+        } else if v != 1 && v != 2 {
+            broken.push(mig_violation("migration", "vm.location_invalid"))
+        }
+    } else {
+        if v != 0 || r != 0 || p != 0 {
+            broken.push(mig_violation("migration", "deleted.artifact"))
+        }
     }
-    if s.v0 == VM_LOST || s.v1 == VM_LOST || s.v2 == VM_LOST {
-        broken.push(verify.FailureId.invariant("no-lost-vm", verify.FailureKind.Custom("atlas-migration-lost-vm")))
+    if p > 4 {
+        broken.push(mig_violation("migration", "phase.invalid"))
     }
-    if s.v0 == VM_BOTH || s.v1 == VM_BOTH || s.v2 == VM_BOTH {
-        broken.push(verify.FailureId.invariant("single-host", verify.FailureKind.Custom("atlas-vm-on-two-hosts")))
+    if r == 3 {
+        broken.push(mig_violation("migration", "reservation.multi_host"))
     }
-    if present_count(s) > TENANT_QUOTA_VMS {
-        broken.push(verify.FailureId.invariant("tenant-quota", verify.FailureKind.Custom("atlas-tenant-quota")))
+    if p == 2 || p == 3 {
+        if r == 0 {
+            broken.push(mig_violation("migration", "reservation.missing_for_phase"))
+        }
+        if r != 0 && r == v {
+            broken.push(mig_violation("migration", "reservation.target_conflict"))
+        }
+    }
+    if p == 1 && r != 0 {
+        broken.push(mig_violation("migration", "reservation.held_without_reserve"))
+    }
+    if p == 4 && r != 0 {
+        broken.push(mig_violation("migration", "reservation.held_after_commit"))
+    }
+    if p == 0 && r != 0 {
+        broken.push(mig_violation("migration", "reservation.leak"))
     }
 }
 
-impl verify.Named<AtlasAct> for AtlasModel {
-    fn action_name(_m: Self, a: AtlasAct) -> str { atlas_act_name(a) }
-}
-
-impl verify.Named<AtlasAct> for BrokenAtlasModel {
-    fn action_name(_m: Self, a: AtlasAct) -> str { atlas_act_name(a) }
-}
-
-pub fn atlas_actions(mut out: Vec<AtlasAct>) {
-    for w: u8 in 0..3u8 {
-        out.push(AtlasAct.CreateVm { which: w, host: 0u8 })
-        out.push(AtlasAct.CreateVm { which: w, host: 1u8 })
-        out.push(AtlasAct.DeleteVm { which: w })
-        out.push(AtlasAct.Reserve { which: w, to: 0u8 })
-        out.push(AtlasAct.Reserve { which: w, to: 1u8 })
-        out.push(AtlasAct.Commit { which: w })
-        out.push(AtlasAct.Cleanup { which: w })
-        out.push(AtlasAct.Abort { which: w })
+impl verify.Model<MigState, MigAct> for MigModel {
+    fn init(_m: Self, mut out: Vec<MigState>) {
+        out.push(MigState {
+            v0: 0, r0: 0, p0: 0, ex0: false,
+            v1: 0, r1: 0, p1: 0, ex1: false,
+        })
     }
-    out.push(AtlasAct.RejectedNoop)
-}
-
-impl verify.Model<AtlasState, AtlasAct> for AtlasModel {
-    fn init(_m: Self, mut out: Vec<AtlasState>) {
-        out.push(AtlasState { v0: 0u8, v1: 0u8, v2: 0u8 })
+    fn actions(m: Self, s: MigState, mut out: Vec<MigAct>) {
+        for which in 0..2 {
+            for kind in 0..9 {
+                let a = MigAct { kind: kind.to_u8(), which: which.to_u8() }
+                if mig_action_legal(m, s, a) {
+                    out.push(a)
+                }
+            }
+        }
     }
-    fn actions(_m: Self, _s: AtlasState, mut out: Vec<AtlasAct>) { atlas_actions(mut out) }
-    fn step(_m: Self, s: AtlasState, a: AtlasAct) -> Option<AtlasState> { atlas_step(s, a) }
-    fn check(_m: Self, s: AtlasState, mut broken: Vec<verify.FailureId>) { atlas_check(s, mut broken) }
+    fn step(m: Self, s: MigState, a: MigAct) -> Option<MigState> {
+        mig_step(m, s, a)
+    }
+    fn check(_m: Self, s: MigState, mut broken: Vec<verify.FailureId>) {
+        mig_check_vm(s, s.v0, s.r0, s.p0, s.ex0, mut broken)
+        mig_check_vm(s, s.v1, s.r1, s.p1, s.ex1, mut broken)
+        let u0 = mig_host_usage(s, 0)
+        let u1 = mig_host_usage(s, 1)
+        if u0 > 2 {
+            broken.push(mig_violation("migration", "host.resource.overbooked"))
+            if (s.ex0 && s.r0 != 0) || (s.ex1 && s.r1 != 0) {
+                broken.push(mig_violation("migration", "reservation.double_allocated"))
+            }
+        }
+        if u1 > 2 {
+            broken.push(mig_violation("migration", "host.resource.overbooked"))
+            if (s.ex0 && s.r0 != 0) || (s.ex1 && s.r1 != 0) {
+                broken.push(mig_violation("migration", "reservation.double_allocated"))
+            }
+        }
+    }
 }
 
-/// A deliberately broken model: CreateVm ignores capacity and quota, and Abort after
-/// Commit loses the VM. The checker must catch it.
+@derive(Copy, Eq, Ord, Hash)
+pub enum AdmAct {
+    Create,
+    RetryCreate,
+    Delete,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum AdmBug {
+    None,
+    DuplicateIdempotent,
+    AllowOverQuota,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct AdmState {
+    pub count: u8,
+    pub rejected_touched: bool,
+}
+
 @derive(Copy)
-pub struct BrokenModel2 {}
+pub struct AdmModel {
+    pub bug: AdmBug,
+}
 
-pub fn broken_step(s: AtlasState, a: AtlasAct) -> Option<AtlasState> {
-    match (a) {
-        AtlasAct.CreateVm { which, host } => {
-            if code_of(s, which) != VM_ABSENT {
-                Option.None
-            } else {
-                Option.Some { value: with_code(s, which, if host == 0u8 { VM_H0 } else { VM_H1 }) }
-            }
-        },
-        AtlasAct.Abort { which } => {
-            let c = code_of(s, which)
-            if c == VM_COM_H1 || c == VM_COM_H0 {
-                Option.Some { value: with_code(s, which, VM_LOST) }
-            } else {
-                atlas_step(s, a)
-            }
-        },
-        _ => atlas_step(s, a),
+impl verify.Model<AdmState, AdmAct> for AdmModel {
+    fn init(_m: Self, mut out: Vec<AdmState>) {
+        out.push(AdmState { count: 0, rejected_touched: false })
     }
-}
-
-impl verify.Named<AtlasAct> for BrokenModel2 {
-    fn action_name(_m: Self, a: AtlasAct) -> str { atlas_act_name(a) }
-}
-
-impl verify.Model<AtlasState, AtlasAct> for BrokenModel2 {
-    fn init(_m: Self, mut out: Vec<AtlasState>) {
-        out.push(AtlasState { v0: 0u8, v1: 0u8, v2: 0u8 })
+    fn actions(m: Self, s: AdmState, mut out: Vec<AdmAct>) {
+        if s.count == 0 {
+            out.push(.Create)
+        } else {
+            out.push(.RetryCreate)
+            out.push(.Delete)
+            if m.bug is .AllowOverQuota {
+                out.push(.Create)
+            }
+        }
     }
-    fn actions(_m: Self, _s: AtlasState, mut out: Vec<AtlasAct>) { atlas_actions(mut out) }
-    fn step(_m: Self, s: AtlasState, a: AtlasAct) -> Option<AtlasState> { broken_step(s, a) }
-    fn check(_m: Self, s: AtlasState, mut broken: Vec<verify.FailureId>) { atlas_check(s, mut broken) }
-}
-
-pub struct VerifyOutcome {
-    pub proved: bool,
-    pub states: u64,
-    pub edges: u64,
-    pub note: str,
-}
-
-pub fn atlas_verify() -> VerifyOutcome {
-    let sp = verify.spec<AtlasModel, AtlasState, AtlasAct>(AtlasModel {})
-    let found = sp.try_explore(.{ name: "atlas-core" })
-    match (found.verdict) {
-        .Proved { stats: .Graph { states, edges, .. } } => VerifyOutcome { proved: true, states: states, edges: edges, note: "proved" },
-        .Bounded { states, edges, .. } => VerifyOutcome { proved: false, states: states, edges: edges, note: "bounded" },
-        .Violated { .. } => VerifyOutcome { proved: false, states: 0u64, edges: 0u64, note: "violated" },
-        _ => VerifyOutcome { proved: false, states: 0u64, edges: 0u64, note: "unknown" },
+    fn step(m: Self, s: AdmState, a: AdmAct) -> Option<AdmState> {
+        match a {
+            .Create => {
+                if s.count == 0 {
+                    .Some(AdmState { count: 1, rejected_touched: false })
+                } else if m.bug is .AllowOverQuota {
+                    .Some(AdmState { count: s.count, rejected_touched: true })
+                } else {
+                    .None
+                }
+            },
+            .RetryCreate => {
+                if s.count == 0 { return .None }
+                if m.bug is .DuplicateIdempotent {
+                    .Some(AdmState { count: s.count + 1, rejected_touched: s.rejected_touched })
+                } else {
+                    .Some(s)
+                }
+            },
+            .Delete => {
+                if s.count == 0 { return .None }
+                .Some(AdmState { count: 0, rejected_touched: s.rejected_touched })
+            },
+        }
+    }
+    fn check(_m: Self, s: AdmState, mut broken: Vec<verify.FailureId>) {
+        if s.count > 1 {
+            broken.push(verify.FailureId.invariant(
+                "admission",
+                verify.FailureKind.Custom("quota_or_idempotent.duplicate_effects".clone()),
+            ))
+        }
+        if s.rejected_touched {
+            broken.push(verify.FailureId.invariant(
+                "admission",
+                verify.FailureKind.Custom("rejected.state_changed".clone()),
+            ))
+        }
     }
 }

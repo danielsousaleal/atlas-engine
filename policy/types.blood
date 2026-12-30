@@ -1,123 +1,139 @@
-namespace atlas_policy
+namespace atlas.policy
 
-@derive(std.Json)
-pub struct HostRec {
-    pub id: u64 = 0,
-    pub cpu: u64 = 0,
-    pub ram_mb: u64 = 0,
-    pub storage_gb: u64 = 0,
-    pub net_mbps: u64 = 0,
-    pub gpus: u64 = 0,
-    pub vram_mb: u64 = 0,
-    pub online: bool = true,
-    pub used_cpu: u64 = 0,
-    pub used_ram_mb: u64 = 0,
-    pub used_storage_gb: u64 = 0,
-    pub used_net_mbps: u64 = 0,
-    pub used_gpus: u64 = 0,
-    pub used_vram_mb: u64 = 0,
-    pub active_vms: u64 = 0,
-    pub free_cpu: u64 = 0,
-    pub free_ram_mb: u64 = 0,
-    pub free_storage_gb: u64 = 0,
-    pub free_net_mbps: u64 = 0,
-    pub free_gpus: u64 = 0,
-    pub free_vram_mb: u64 = 0,
-    pub numa_nodes: u64 = 1,
+@derive(Copy, Eq, Show)
+pub struct Host {
+    pub id: u64
+    pub threads: u64
+    pub ram_mb: u64
+    pub storage_gb: u64
+    pub net_mbps: u64
+    pub gpu_count: u64
+    pub vram_mb: u64
+    pub numa_nodes: u64
+    pub online: bool
+    pub failure_domain: u64
+}
+
+@derive(Eq, Show)
+pub struct Vm {
+    pub id: u64
+    pub tenant: str
+    pub priority: u64
+    pub state: u64
+    pub host_id: u64
+    pub vcpu: u64
+    pub ram_mb: u64
+    pub storage_gb: u64
+    pub net_mbps: u64
+    pub gpu: u64
+    pub vram_mb: u64
+    pub overcommit: u64
+    pub numa_strict: bool
+    pub numa_node: i64
+    pub affinity: Vec<u64>
+    pub anti_affinity: Vec<u64>
+}
+
+@derive(Eq, Show)
+pub struct Quota {
+    pub tenant: str
+    pub max_vms: u64
+    pub max_vcpu: u64
+    pub max_ram_mb: u64
+    pub max_storage_gb: u64
+    pub max_gpu: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Reservation {
+    pub id: u64
+    pub vm_id: u64
+    pub host_id: u64
+    pub vcpu: u64
+    pub ram_mb: u64
+    pub storage_gb: u64
+    pub net_mbps: u64
+    pub gpu: u64
+    pub vram_mb: u64
+    pub overcommit: u64
+    pub pending: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct Reported {
+    pub total_hosts: u64
+    pub total_vms: u64
+    pub active_hosts: u64
+    pub placed_vms: u64
+    pub pending_reservations: u64
+    pub total_used_cpu: f64
+    pub total_used_ram_mb: f64
+    pub total_used_storage_gb: f64
+}
+
+@derive(Eq, Show)
+pub struct State {
+    pub hosts: Vec<Host>
+    pub vms: Vec<Vm>
+    pub quotas: Vec<Quota>
+    pub reservations: Vec<Reservation>
+    pub reported: Reported
+}
+
+@derive(Copy, Eq, Show)
+pub struct Move {
+    pub vm_id: u64
+    pub from_host_id: u64
+    pub to_host_id: u64
+}
+
+@derive(Eq, Show)
+pub struct Plan {
+    pub moves: Vec<Move>
+}
+
+@derive(Eq, Show)
+pub struct ProposedVm {
+    pub id: u64
+    pub tenant: str
+    pub priority: u64
+    pub vcpu: u64
+    pub ram_mb: u64
+    pub storage_gb: u64
+    pub net_mbps: u64
+    pub gpu: u64
+    pub vram_mb: u64
+    pub overcommit: u64
+    pub numa_strict: bool
+    pub numa_node: i64
+    pub affinity: Vec<u64>
+    pub anti_affinity: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Demand {
+    pub cpu_milli: u64
+    pub ram3: u64
+    pub storage_gb: u64
+    pub net_mbps: u64
+    pub gpu: u64
+    pub vram_mb: u64
+}
+
+@derive(Eq, Show)
+pub struct CheckReport {
+    pub violations: Vec<str>
+    pub checks: u64
+    pub mismatches: u64
 }
 
 @derive(std.Json)
-pub struct VmRec {
-    pub id: u64 = 0,
-    pub host: Option<u64> = Option.None,
-    pub tenant: u64 = 0,
-    pub state: str = "",
-    pub billed_cpu: u64 = 0,
-    pub billed_ram_mb: u64 = 0,
-    pub req_cpu: u64 = 0,
-    pub req_ram_mb: u64 = 0,
-    pub storage_gb: u64 = 0,
-    pub net_mbps: u64 = 0,
-    pub gpus: u64 = 0,
-    pub vram_mb: u64 = 0,
-    pub cpu: u64 = 0,
-    pub ram_mb: u64 = 0,
-    pub numa_strict: bool = false,
-}
-
-@derive(std.Json)
-pub struct TenantRec {
-    pub id: u64 = 0,
-    pub quota_vcpu: u64 = 0,
-    pub quota_ram_mb: u64 = 0,
-    pub quota_storage_gb: u64 = 0,
-    pub quota_vms: u64 = 0,
-    pub used_vcpu: u64 = 0,
-    pub used_ram_mb: u64 = 0,
-    pub used_storage_gb: u64 = 0,
-    pub used_vms: u64 = 0,
-}
-
-@derive(std.Json)
-pub struct ResRec {
-    pub id: u64 = 0,
-    pub host: u64 = 0,
-    pub vm: u64 = 0,
-    pub tenant: u64 = 0,
-    pub billed_cpu: u64 = 0,
-    pub billed_ram_mb: u64 = 0,
-    pub req_cpu: u64 = 0,
-    pub req_ram_mb: u64 = 0,
-    pub storage_gb: u64 = 0,
-    pub net_mbps: u64 = 0,
-    pub gpus: u64 = 0,
-    pub vram_mb: u64 = 0,
-}
-
-@derive(std.Json)
-pub struct MigRec {
-    pub vm: u64 = 0,
-    pub from: u64 = 0,
-    pub to: u64 = 0,
-    pub phase: str = "",
-}
-
-@derive(std.Json)
-pub struct Req {
-    pub v: u64 = 0,
-    pub op: str = "",
-    pub now_ms: u64 = 0,
-    pub hosts: Vec<HostRec> = [],
-    pub vms: Vec<VmRec> = [],
-    pub tenants: Vec<TenantRec> = [],
-    pub reservations: Vec<ResRec> = [],
-    pub migrations: Vec<MigRec> = [],
-    pub host: HostRec = HostRec {},
-    pub vm: VmRec = VmRec {},
-    pub tenant: Option<TenantRec> = Option.None,
-}
-
-@derive(std.Json)
-pub struct Checked {
-    pub hosts: u64 = 0,
-    pub vms: u64 = 0,
-    pub tenants: u64 = 0,
-    pub reservations: u64 = 0,
-    pub migrations: u64 = 0,
-    pub violations: u64 = 0,
-}
-
-@derive(std.Json)
-pub struct Resp {
-    pub v: u64 = 1,
-    pub ok: bool = false,
-    pub op: str = "",
-    pub violations: Vec<str> = [],
-    pub digest: str = "",
-    pub checked: Checked = Checked {},
-    pub proved: bool = false,
-    pub states: u64 = 0,
-    pub edges: u64 = 0,
-    pub note: str = "",
-    pub error: str = "",
+pub struct Reply {
+    pub v: u64
+    pub op: str
+    pub ok: bool
+    pub verdict: str
+    pub reasons: Vec<str>
+    pub checks: u64
+    pub mismatches: u64
 }

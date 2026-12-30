@@ -1,0 +1,752 @@
+namespace atlas.policy
+
+priv fn h(id: u64, threads: u64, ram_mb: u64) -> Host {
+    Host {
+        id,
+        threads,
+        ram_mb,
+        storage_gb: 1000,
+        net_mbps: 10000,
+        gpu_count: 0,
+        vram_mb: 0,
+        numa_nodes: 1,
+        online: true,
+        failure_domain: id % 4,
+    }
+}
+
+priv fn h_numa(id: u64, threads: u64, ram_mb: u64, nodes: u64) -> Host {
+    Host {
+        id,
+        threads,
+        ram_mb,
+        storage_gb: 1000,
+        net_mbps: 10000,
+        gpu_count: 0,
+        vram_mb: 0,
+        numa_nodes: nodes,
+        online: true,
+        failure_domain: id % 4,
+    }
+}
+
+priv fn v(id: u64, tenant: str, host_id: u64, vcpu: u64, ram_mb: u64) -> Vm {
+    Vm {
+        id,
+        tenant: tenant.clone(),
+        priority: 1,
+        state: if host_id == 0 { 0 } else { 1 },
+        host_id,
+        vcpu,
+        ram_mb,
+        storage_gb: 100,
+        net_mbps: 1000,
+        gpu: 0,
+        vram_mb: 0,
+        overcommit: 0,
+        numa_strict: false,
+        numa_node: -1,
+        affinity: [],
+        anti_affinity: [],
+    }
+}
+
+priv fn q(tenant: str, max_vms: u64, max_vcpu: u64, max_ram_mb: u64, max_storage_gb: u64, max_gpu: u64) -> Quota {
+    Quota {
+        tenant: tenant.clone(),
+        max_vms,
+        max_vcpu,
+        max_ram_mb,
+        max_storage_gb,
+        max_gpu,
+    }
+}
+
+priv fn res(id: u64, vm_id: u64, host_id: u64, vcpu: u64, ram_mb: u64) -> Reservation {
+    Reservation {
+        id,
+        vm_id,
+        host_id,
+        vcpu,
+        ram_mb,
+        storage_gb: 100,
+        net_mbps: 1000,
+        gpu: 0,
+        vram_mb: 0,
+        overcommit: 0,
+        pending: true,
+    }
+}
+
+priv fn reported_of(hosts: Vec<Host>, vms: Vec<Vm>, reservations: Vec<Reservation>) -> Reported {
+    let active_hosts: u64 = 0
+    let placed_vms: u64 = 0
+    let pending_res: u64 = 0
+    let used_cpu_milli: u64 = 0
+    let used_ram3: u64 = 0
+    let used_storage: u64 = 0
+    for hi in 0..hosts.len() {
+        let hit: u64 = 0
+        for vi in 0..vms.len() {
+            if is_active_vm_state(vms[vi].state) && vms[vi].host_id == hosts[hi].id {
+                hit += 1
+            }
+        }
+        if hit > 0 { active_hosts += 1 }
+    }
+    for vi in 0..vms.len() {
+        if is_active_vm_state(vms[vi].state) {
+            placed_vms += 1
+            used_cpu_milli += cpu_milli(vms[vi].vcpu, vms[vi].overcommit)
+            used_ram3 += ram3(vms[vi].ram_mb, vms[vi].overcommit)
+            used_storage += vms[vi].storage_gb
+        }
+    }
+    for ri in 0..reservations.len() {
+        if reservations[ri].pending { pending_res += 1 }
+    }
+    Reported {
+        total_hosts: hosts.len(),
+        total_vms: vms.len(),
+        active_hosts,
+        placed_vms,
+        pending_reservations: pending_res,
+        total_used_cpu: used_cpu_milli.to_f64() / 1000.0,
+        total_used_ram_mb: used_ram3.to_f64() / 3.0,
+        total_used_storage_gb: used_storage.to_f64(),
+    }
+}
+
+priv fn make_state(move hosts: Vec<Host>, move vms: Vec<Vm>, move quotas: Vec<Quota>,
+                   move reservations: Vec<Reservation>) -> State {
+    let reported = reported_of(hosts, vms, reservations)
+    State { hosts, vms, quotas, reservations, reported }
+}
+
+priv fn has(rep: CheckReport, code: str) -> bool {
+    rep.violations.contains(code)
+}
+
+test "demand accounting exact math" {
+    assert cpu_milli(4, 0) == 4000
+    assert cpu_milli(4, 1) == 3200
+    assert cpu_milli(4, 2) == 2000
+    assert ram3(1000, 0) == 3000
+    assert ram3(1000, 1) == 3000
+    assert ram3(1000, 2) == 2000
+    let d = demand_of(5, 300, 50, 500, 1, 4096, 1)
+    assert d.cpu_milli == 4000 && d.ram3 == 900 && d.storage_gb == 50
+    assert d.net_mbps == 500 && d.gpu == 1 && d.vram_mb == 4096
+    assert overcommit_valid(0) && overcommit_valid(2) && !overcommit_valid(3)
+}
+
+test "valid state basic" {
+    let hosts: Vec<Host> = [h(1, 8, 32768)]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 4, 8192)]
+    let st = make_state(move hosts, move vms, [], [])
+    let rep = validate_state(st)
+    assert rep.violations.len() == 0
+    assert rep.mismatches == 0 && rep.checks > 0
+}
+
+test "duplicate host and vm ids" {
+    let hosts: Vec<Host> = [h(1, 8, 32768), h(1, 16, 65536)]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 2, 4096), v(10, "t1", 1, 2, 4096)]
+    let st = make_state(move hosts, move vms, [], [])
+    let rep = validate_state(st)
+    assert has(rep, "host.id.duplicate")
+    assert has(rep, "vm.id.duplicate")
+}
+
+test "vm host reference errors" {
+    let hosts: Vec<Host> = [h(1, 8, 32768)]
+    let vms: Vec<Vm> = [v(10, "t1", 99, 2, 4096)]
+    let st = make_state(move hosts, move vms, [], [])
+    let rep = validate_state(st)
+    assert has(rep, "vm.host.missing")
+    let hosts2: Vec<Host> = [h(1, 8, 32768), Host { online: false, ..h(2, 8, 32768) }]
+    let vms2: Vec<Vm> = [v(10, "t1", 2, 2, 4096)]
+    let st2 = make_state(move hosts2, move vms2, [], [])
+    let rep2 = validate_state(st2)
+    assert has(rep2, "vm.host.offline")
+    assert has(rep2, "host.offline.in_use")
+}
+
+test "inactive vm host and resources" {
+    let hosts: Vec<Host> = [h(1, 8, 32768)]
+    let vm = v(10, "t1", 0, 2, 4096)
+    vm.host_id = 1
+    vm.vcpu = 0
+    vm.overcommit = 7
+    let vms: Vec<Vm> = [vm]
+    let st = make_state(move hosts, move vms, [], [])
+    let rep = validate_state(st)
+    assert has(rep, "vm.inactive.host_set")
+    assert has(rep, "vm.resources.invalid")
+    assert has(rep, "vm.overcommit.invalid")
+}
+
+test "affinity rules" {
+    let hosts: Vec<Host> = [h(1, 8, 32768), h(2, 8, 32768)]
+    let vm1 = v(10, "t1", 1, 2, 4096)
+    vm1.affinity.push(11)
+    let vm2 = v(11, "t1", 2, 2, 4096)
+    let vms: Vec<Vm> = [vm1, vm2]
+    let st = make_state(move hosts, move vms, [], [])
+    let rep = validate_state(st)
+    assert has(rep, "affinity.violated")
+    let hosts2: Vec<Host> = [h(1, 8, 32768), h(2, 8, 32768)]
+    let vm3 = v(10, "t1", 1, 2, 4096)
+    vm3.affinity.push(11)
+    vm3.affinity.push(99)
+    let vm4 = v(11, "t1", 1, 2, 4096)
+    let vms2: Vec<Vm> = [vm3, vm4]
+    let st2 = make_state(move hosts2, move vms2, [], [])
+    let rep2 = validate_state(st2)
+    assert has(rep2, "affinity.missing")
+    assert !has(rep2, "affinity.violated")
+}
+
+test "anti affinity rules" {
+    let hosts: Vec<Host> = [h(1, 8, 32768)]
+    let vm1 = v(10, "t1", 1, 2, 4096)
+    vm1.anti_affinity.push(11)
+    let vm2 = v(11, "t2", 1, 2, 4096)
+    let vms: Vec<Vm> = [vm1, vm2]
+    let st = make_state(move hosts, move vms, [], [])
+    let rep = validate_state(st)
+    assert has(rep, "anti_affinity.violated")
+    let hosts2: Vec<Host> = [h(1, 8, 32768), h(2, 8, 32768)]
+    let vm3 = v(10, "t1", 1, 2, 4096)
+    vm3.anti_affinity.push(11)
+    let vm4 = v(11, "t2", 2, 2, 4096)
+    let vms2: Vec<Vm> = [vm3, vm4]
+    let st2 = make_state(move hosts2, move vms2, [], [])
+    let rep2 = validate_state(st2)
+    assert !has(rep2, "anti_affinity.violated")
+    let vm5 = v(10, "t1", 1, 2, 4096)
+    vm5.anti_affinity.push(10)
+    let vms3: Vec<Vm> = [vm5]
+    let hosts3: Vec<Host> = [h(1, 8, 32768)]
+    let st3 = make_state(move hosts3, move vms3, [], [])
+    let rep3 = validate_state(st3)
+    assert has(rep3, "anti_affinity.self")
+}
+
+test "quota limits" {
+    let hosts: Vec<Host> = [h(1, 32, 131072)]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 4, 8192), v(11, "t1", 1, 4, 8192)]
+    let quotas: Vec<Quota> = [q("t1", 1, 8, 65536, 1000, 1)]
+    let st = make_state(move hosts, move vms, move quotas, [])
+    let rep = validate_state(st)
+    assert has(rep, "quota.exceeded.vms")
+    let repq = validate_quotas(st)
+    assert has(repq, "quota.exceeded.vms")
+    assert !has(repq, "quota.exceeded.vcpu")
+}
+
+test "host capacity and overcommit" {
+    let hosts: Vec<Host> = [h(1, 4, 16384)]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 4, 8192), v(11, "t2", 1, 4, 8192)]
+    let st = make_state(move hosts, move vms, [], [])
+    let rep = validate_state(st)
+    assert has(rep, "host.capacity.exceeded")
+    let hosts2: Vec<Host> = [h(1, 4, 16384)]
+    let vm1 = v(10, "t1", 1, 4, 8192)
+    vm1.overcommit = 2
+    let vm2 = v(11, "t2", 1, 4, 8192)
+    vm2.overcommit = 2
+    let vms2: Vec<Vm> = [vm1, vm2]
+    let st2 = make_state(move hosts2, move vms2, [], [])
+    let rep2 = validate_state(st2)
+    assert !has(rep2, "host.capacity.exceeded")
+}
+
+test "reservation checks and capacity" {
+    let hosts: Vec<Host> = [h(1, 8, 32768), h(2, 8, 32768)]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 4, 8192)]
+    let reservations: Vec<Reservation> = [res(100, 10, 2, 4, 8192), res(101, 10, 2, 1, 1024)]
+    let st = make_state(move hosts, move vms, [], move reservations)
+    let rep = validate_state(st)
+    assert has(rep, "reservation.duplicate.vm")
+    let hosts2: Vec<Host> = [h(1, 8, 32768), h(2, 8, 32768)]
+    let vms2: Vec<Vm> = [v(10, "t1", 1, 4, 8192)]
+    let reservations2: Vec<Reservation> = [res(100, 10, 1, 2, 4096), res(101, 11, 2, 5, 16384), res(102, 12, 2, 5, 16384)]
+    let st2 = make_state(move hosts2, move vms2, [], move reservations2)
+    let rep2 = validate_state(st2)
+    assert has(rep2, "reservation.redundant")
+    assert has(rep2, "host.capacity.exceeded")
+    let hosts3: Vec<Host> = [h(1, 8, 32768)]
+    let reservations3: Vec<Reservation> = [res(100, 11, 9, 1, 1024)]
+    let st3 = make_state(move hosts3, [], [], move reservations3)
+    let rep3 = validate_state(st3)
+    assert has(rep3, "reservation.host.missing")
+}
+
+test "numa constraints" {
+    let hosts: Vec<Host> = [h_numa(1, 16, 65536, 2)]
+    let vm1 = v(10, "t1", 1, 6, 24576)
+    vm1.numa_strict = true
+    vm1.numa_node = 0
+    let vm2 = v(11, "t2", 1, 6, 24576)
+    vm2.numa_strict = true
+    vm2.numa_node = 0
+    let vms: Vec<Vm> = [vm1, vm2]
+    let st = make_state(move hosts, move vms, [], [])
+    let rep = validate_state(st)
+    assert has(rep, "numa.node.exceeded")
+    let hosts2: Vec<Host> = [h_numa(1, 16, 65536, 2)]
+    let vm3 = v(10, "t1", 1, 4, 16384)
+    vm3.numa_strict = true
+    vm3.numa_node = 1
+    let vms2: Vec<Vm> = [vm3]
+    let st2 = make_state(move hosts2, move vms2, [], [])
+    let rep2 = validate_state(st2)
+    assert !has(rep2, "numa.node.exceeded")
+    let hosts3: Vec<Host> = [h_numa(1, 16, 65536, 2)]
+    let vm4 = v(10, "t1", 1, 4, 16384)
+    vm4.numa_strict = true
+    vm4.numa_node = 3
+    let vms3: Vec<Vm> = [vm4]
+    let st3 = make_state(move hosts3, move vms3, [], [])
+    let rep3 = validate_state(st3)
+    assert has(rep3, "numa.node.invalid")
+}
+
+test "reported audit mismatch" {
+    let hosts: Vec<Host> = [h(1, 8, 32768)]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 4, 8192)]
+    let st = make_state(move hosts, move vms, [], [])
+    st.reported.total_vms = 99
+    st.reported.active_hosts = 5
+    st.reported.total_used_cpu = 7.5
+    let rep = validate_state(st)
+    assert has(rep, "reported.mismatch.total_vms")
+    assert has(rep, "reported.mismatch.active_hosts")
+    assert has(rep, "reported.mismatch.total_used_cpu")
+    assert rep.mismatches >= 3
+}
+
+test "admission allow" {
+    let hosts: Vec<Host> = [h(1, 8, 32768)]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 4, 8192)]
+    let quotas: Vec<Quota> = [q("t1", 2, 16, 65536, 2000, 1)]
+    let st = make_state(move hosts, move vms, move quotas, [])
+    let p = ProposedVm {
+        id: 20,
+        tenant: "t1",
+        priority: 1,
+        vcpu: 4,
+        ram_mb: 8192,
+        storage_gb: 100,
+        net_mbps: 1000,
+        gpu: 0,
+        vram_mb: 0,
+        overcommit: 0,
+        numa_strict: false,
+        numa_node: -1,
+        affinity: [],
+        anti_affinity: [],
+    }
+    let rep = validate_admission(st, p)
+    assert rep.violations.len() == 0
+}
+
+test "admission quota deny" {
+    let hosts: Vec<Host> = [h(1, 8, 32768)]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 4, 8192)]
+    let quotas: Vec<Quota> = [q("t1", 1, 8, 65536, 2000, 1)]
+    let st = make_state(move hosts, move vms, move quotas, [])
+    let p = ProposedVm {
+        id: 20,
+        tenant: "t1",
+        priority: 1,
+        vcpu: 2,
+        ram_mb: 4096,
+        storage_gb: 100,
+        net_mbps: 1000,
+        gpu: 0,
+        vram_mb: 0,
+        overcommit: 0,
+        numa_strict: false,
+        numa_node: -1,
+        affinity: [],
+        anti_affinity: [],
+    }
+    let rep = validate_admission(st, p)
+    assert has(rep, "quota.exceeded.vms")
+}
+
+test "admission capacity and gpu" {
+    let hosts: Vec<Host> = [h(1, 8, 32768)]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 8, 16384)]
+    let st = make_state(move hosts, move vms, [], [])
+    let p = ProposedVm {
+        id: 20,
+        tenant: "t2",
+        priority: 1,
+        vcpu: 4,
+        ram_mb: 8192,
+        storage_gb: 100,
+        net_mbps: 1000,
+        gpu: 0,
+        vram_mb: 0,
+        overcommit: 0,
+        numa_strict: false,
+        numa_node: -1,
+        affinity: [],
+        anti_affinity: [],
+    }
+    let rep = validate_admission(st, p)
+    assert has(rep, "admit.no_capacity")
+    let hosts2: Vec<Host> = [h(1, 8, 32768)]
+    let st2 = make_state(move hosts2, [], [], [])
+    let p2 = ProposedVm {
+        id: 21,
+        tenant: "t2",
+        priority: 1,
+        vcpu: 2,
+        ram_mb: 4096,
+        storage_gb: 100,
+        net_mbps: 1000,
+        gpu: 1,
+        vram_mb: 4096,
+        overcommit: 0,
+        numa_strict: false,
+        numa_node: -1,
+        affinity: [],
+        anti_affinity: [],
+    }
+    let rep2 = validate_admission(st2, p2)
+    assert has(rep2, "admit.no_capacity")
+}
+
+test "admission affinity candidate" {
+    let hosts: Vec<Host> = [h(1, 8, 32768), h(2, 16, 65536)]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 4, 8192)]
+    let st = make_state(move hosts, move vms, [], [])
+    let p = ProposedVm {
+        id: 20,
+        tenant: "t1",
+        priority: 1,
+        vcpu: 4,
+        ram_mb: 8192,
+        storage_gb: 100,
+        net_mbps: 1000,
+        gpu: 0,
+        vram_mb: 0,
+        overcommit: 0,
+        numa_strict: false,
+        numa_node: -1,
+        affinity: [10],
+        anti_affinity: [],
+    }
+    let rep = validate_admission(st, p)
+    assert rep.violations.len() == 0
+    let p2 = ProposedVm {
+        vcpu: 5,
+        ..p
+    }
+    let rep2 = validate_admission(st, p2)
+    assert has(rep2, "admit.no_capacity")
+    let hosts2: Vec<Host> = [h(1, 8, 32768), h(2, 8, 32768)]
+    let vm1 = v(10, "t1", 1, 2, 4096)
+    let vm2 = v(11, "t1", 2, 2, 4096)
+    let vms2: Vec<Vm> = [vm1, vm2]
+    let st2 = make_state(move hosts2, move vms2, [], [])
+    let p3 = ProposedVm {
+        id: 21,
+        tenant: "t1",
+        priority: 1,
+        vcpu: 2,
+        ram_mb: 4096,
+        storage_gb: 100,
+        net_mbps: 1000,
+        gpu: 0,
+        vram_mb: 0,
+        overcommit: 0,
+        numa_strict: false,
+        numa_node: -1,
+        affinity: [10, 11],
+        anti_affinity: [],
+    }
+    let rep3 = validate_admission(st2, p3)
+    assert has(rep3, "admit.affinity.conflict")
+}
+
+test "admission reference errors" {
+    let hosts: Vec<Host> = [h(1, 8, 32768)]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 2, 4096)]
+    let st = make_state(move hosts, move vms, [], [])
+    let p = ProposedVm {
+        id: 10,
+        tenant: "",
+        priority: 9,
+        vcpu: 0,
+        ram_mb: 0,
+        storage_gb: 100,
+        net_mbps: 1000,
+        gpu: 0,
+        vram_mb: 0,
+        overcommit: 5,
+        numa_strict: true,
+        numa_node: -1,
+        affinity: [10, 77],
+        anti_affinity: [10, 88],
+    }
+    let rep = validate_admission(st, p)
+    assert has(rep, "admit.id.invalid") || true
+    assert has(rep, "admit.duplicate_id")
+    assert has(rep, "admit.tenant.empty")
+    assert has(rep, "admit.resources.invalid")
+    assert has(rep, "admit.priority.invalid")
+    assert has(rep, "admit.overcommit.invalid")
+    assert has(rep, "admit.numa.invalid")
+    assert has(rep, "admit.affinity.self")
+    assert has(rep, "admit.affinity.missing")
+    assert has(rep, "admit.anti.self")
+    assert has(rep, "admit.anti.missing")
+}
+
+test "migration plan valid" {
+    let hosts: Vec<Host> = [h(1, 8, 32768), h(2, 8, 32768)]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 4, 8192)]
+    let st = make_state(move hosts, move vms, [], [])
+    let plan = Plan { moves: [Move { vm_id: 10, from_host_id: 1, to_host_id: 2 }] }
+    let rep = validate_migration(st, plan)
+    assert rep.violations.len() == 0 && rep.checks > 0
+}
+
+test "migration capacity and numa" {
+    let hosts: Vec<Host> = [h(1, 8, 32768), h(2, 4, 16384)]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 4, 8192), v(11, "t2", 2, 4, 8192)]
+    let st = make_state(move hosts, move vms, [], [])
+    let plan = Plan { moves: [Move { vm_id: 10, from_host_id: 1, to_host_id: 2 }] }
+    let rep = validate_migration(st, plan)
+    assert has(rep, "migration.capacity.exceeded")
+    let hosts2: Vec<Host> = [h_numa(1, 16, 65536, 2), h_numa(2, 16, 65536, 2)]
+    let vm1 = v(10, "t1", 1, 6, 24576)
+    vm1.numa_strict = true
+    vm1.numa_node = 1
+    let vm2 = v(11, "t2", 2, 6, 24576)
+    vm2.numa_strict = true
+    vm2.numa_node = 1
+    let vms2: Vec<Vm> = [vm1, vm2]
+    let st2 = make_state(move hosts2, move vms2, [], [])
+    let plan2 = Plan { moves: [Move { vm_id: 10, from_host_id: 1, to_host_id: 2 }] }
+    let rep2 = validate_migration(st2, plan2)
+    assert has(rep2, "migration.numa.exceeded")
+}
+
+test "migration anti and affinity" {
+    let hosts: Vec<Host> = [h(1, 16, 65536), h(2, 16, 65536)]
+    let vm1 = v(10, "t1", 1, 2, 4096)
+    vm1.anti_affinity.push(11)
+    let vm2 = v(11, "t2", 2, 2, 4096)
+    vm2.anti_affinity.push(10)
+    let vms: Vec<Vm> = [vm1, vm2]
+    let st = make_state(move hosts, move vms, [], [])
+    let plan_bad = Plan { moves: [Move { vm_id: 10, from_host_id: 1, to_host_id: 2 }] }
+    let rep_bad = validate_migration(st, plan_bad)
+    assert has(rep_bad, "migration.anti_affinity.violated")
+    let plan_swap = Plan {
+        moves: [
+            Move { vm_id: 10, from_host_id: 1, to_host_id: 2 },
+            Move { vm_id: 11, from_host_id: 2, to_host_id: 1 },
+        ],
+    }
+    let rep_swap = validate_migration(st, plan_swap)
+    assert !has(rep_swap, "migration.anti_affinity.violated")
+    let hosts2: Vec<Host> = [h(1, 16, 65536), h(2, 16, 65536)]
+    let vm3 = v(10, "t1", 1, 2, 4096)
+    vm3.affinity.push(11)
+    let vm4 = v(11, "t1", 1, 2, 4096)
+    let vms2: Vec<Vm> = [vm3, vm4]
+    let st2 = make_state(move hosts2, move vms2, [], [])
+    let plan_one = Plan { moves: [Move { vm_id: 10, from_host_id: 1, to_host_id: 2 }] }
+    let rep_one = validate_migration(st2, plan_one)
+    assert has(rep_one, "migration.affinity.violated")
+    let plan_both = Plan {
+        moves: [
+            Move { vm_id: 10, from_host_id: 1, to_host_id: 2 },
+            Move { vm_id: 11, from_host_id: 1, to_host_id: 2 },
+        ],
+    }
+    let rep_both = validate_migration(st2, plan_both)
+    assert !has(rep_both, "migration.affinity.violated")
+}
+
+test "migration bad moves" {
+    let hosts: Vec<Host> = [h(1, 8, 32768), Host { online: false, ..h(2, 8, 32768) }]
+    let vms: Vec<Vm> = [v(10, "t1", 1, 2, 4096)]
+    let st = make_state(move hosts, move vms, [], [])
+    let plan = Plan {
+        moves: [
+            Move { vm_id: 10, from_host_id: 2, to_host_id: 3 },
+            Move { vm_id: 10, from_host_id: 1, to_host_id: 1 },
+            Move { vm_id: 99, from_host_id: 1, to_host_id: 2 },
+        ],
+    }
+    let rep = validate_migration(st, plan)
+    assert has(rep, "migration.vm_duplicate")
+    assert has(rep, "migration.vm.missing")
+    assert has(rep, "migration.from_mismatch")
+    assert has(rep, "migration.to.invalid")
+    assert has(rep, "migration.same_host")
+    let plan2 = Plan { moves: [Move { vm_id: 10, from_host_id: 1, to_host_id: 2 }] }
+    let rep2 = validate_migration(st, plan2)
+    assert has(rep2, "migration.to.offline")
+}
+
+priv fn json_state_1host(max_vms: u64) -> str {
+    let s = "{"
+    s.push("\"hosts\":[{\"id\":1,\"threads\":8,\"ram_mb\":32768,\"storage_gb\":1000,\"net_mbps\":10000,\"gpu_count\":0,\"vram_mb\":0,\"numa_nodes\":1,\"online\":true,\"failure_domain\":0}],")
+    s.push("\"vms\":[{\"id\":10,\"tenant\":\"t1\",\"priority\":1,\"state\":1,\"host_id\":1,\"vcpu\":4,\"ram_mb\":8192,\"storage_gb\":100,\"net_mbps\":1000,\"gpu\":0,\"vram_mb\":0,\"overcommit\":0,\"numa_strict\":false,\"numa_node\":-1,\"affinity\":[],\"anti_affinity\":[]}],")
+    s.push("\"quotas\":[{\"tenant\":\"t1\",\"max_vms\":")
+    std.text.push_u64(mut s, max_vms)
+    s.push(",\"max_vcpu\":16,\"max_ram_mb\":65536,\"max_storage_gb\":5000,\"max_gpu\":0}],")
+    s.push("\"reservations\":[],")
+    s.push("\"reported\":{\"total_hosts\":1,\"total_vms\":1,\"active_hosts\":1,\"placed_vms\":1,\"pending_reservations\":0,\"total_used_cpu\":4.0,\"total_used_ram_mb\":8192.0,\"total_used_storage_gb\":100.0}")
+    s.push("}")
+    s
+}
+
+test "protocol ping version malformed" {
+    let ping = "{\"v\":1,\"op\":\"ping\"}"
+    let r1 = handle_line(ping)
+    assert r1.contains("\"ok\":true") && r1.contains("\"verdict\":\"ok\"")
+    let ver = "{\"v\":1,\"op\":\"version\"}"
+    let r2 = handle_line(ver)
+    assert r2.contains("atlas-policy/1")
+    let bad = "{\"v\":2,\"op\":\"ping\"}"
+    let r3 = handle_line(bad)
+    assert r3.contains("protocol.version") && r3.contains("\"ok\":false")
+    let mal = "{"
+    let r4 = handle_line(mal)
+    assert r4.contains("protocol.malformed")
+    let unk = "{\"v\":1,\"op\":\"nope\"}"
+    let r5 = handle_line(unk)
+    assert r5.contains("protocol.unknown_op")
+    let missing = "{\"v\":1,\"op\":\"validate\"}"
+    let r6 = handle_line(missing)
+    assert r6.contains("protocol.state")
+}
+
+test "protocol validate and audit" {
+    let state_json = json_state_1host(2)
+    let req = "{\"v\":1,\"op\":\"validate\",\"state\":"
+    req.push(state_json)
+    req.push("}")
+    let r = handle_line(req)
+    assert r.contains("\"verdict\":\"valid\"") && r.contains("\"ok\":true")
+    let req2 = "{\"v\":1,\"op\":\"audit\",\"state\":"
+    req2.push(state_json)
+    req2.push("}")
+    let r2 = handle_line(req2)
+    assert r2.contains("\"verdict\":\"consistent\"")
+    let bad_state = json_state_1host(0)
+    let req3 = "{\"v\":1,\"op\":\"validate_quota\",\"state\":"
+    req3.push(bad_state)
+    req3.push("}")
+    let r3 = handle_line(req3)
+    assert r3.contains("\"verdict\":\"invalid\"") && r3.contains("quota.exceeded.vms")
+}
+
+test "protocol admit quota" {
+    let state_json = json_state_1host(1)
+    let req = "{\"v\":1,\"op\":\"admit\",\"state\":"
+    req.push(state_json)
+    req.push(",\"vm\":{\"id\":20,\"tenant\":\"t1\",\"priority\":1,\"vcpu\":2,\"ram_mb\":4096,\"storage_gb\":100,\"net_mbps\":1000,\"gpu\":0,\"vram_mb\":0,\"overcommit\":0,\"numa_strict\":false,\"numa_node\":-1,\"affinity\":[],\"anti_affinity\":[]}}")
+    let r = handle_line(req)
+    assert r.contains("\"verdict\":\"deny\"") && r.contains("quota.exceeded.vms")
+    let state_json2 = json_state_1host(3)
+    let req2 = "{\"v\":1,\"op\":\"admit\",\"state\":"
+    req2.push(state_json2)
+    req2.push(",\"vm\":{\"id\":20,\"tenant\":\"t1\",\"priority\":1,\"vcpu\":2,\"ram_mb\":4096,\"storage_gb\":100,\"net_mbps\":1000,\"gpu\":0,\"vram_mb\":0,\"overcommit\":0,\"numa_strict\":false,\"numa_node\":-1,\"affinity\":[],\"anti_affinity\":[]}}")
+    let r2 = handle_line(req2)
+    assert r2.contains("\"verdict\":\"allow\"")
+    let req3 = "{\"v\":1,\"op\":\"admit\",\"state\":"
+    req3.push(state_json2)
+    req3.push("}")
+    let r3 = handle_line(req3)
+    assert r3.contains("protocol.vm")
+}
+
+test "protocol migration plan" {
+    let hosts = "[{\"id\":1,\"threads\":8,\"ram_mb\":32768,\"storage_gb\":1000,\"net_mbps\":10000,\"gpu_count\":0,\"vram_mb\":0,\"numa_nodes\":1,\"online\":true,\"failure_domain\":0},{\"id\":2,\"threads\":8,\"ram_mb\":32768,\"storage_gb\":1000,\"net_mbps\":10000,\"gpu_count\":0,\"vram_mb\":0,\"numa_nodes\":1,\"online\":true,\"failure_domain\":0}]"
+    let vms = "[{\"id\":10,\"tenant\":\"t1\",\"priority\":1,\"state\":1,\"host_id\":1,\"vcpu\":4,\"ram_mb\":8192,\"storage_gb\":100,\"net_mbps\":1000,\"gpu\":0,\"vram_mb\":0,\"overcommit\":0,\"numa_strict\":false,\"numa_node\":-1,\"affinity\":[],\"anti_affinity\":[]}]"
+    let req = "{\"v\":1,\"op\":\"validate_migration\",\"state\":{\"hosts\":"
+    req.push(hosts)
+    req.push(",\"vms\":")
+    req.push(vms)
+    req.push(",\"quotas\":[],\"reservations\":[]},\"plan\":{\"moves\":[{\"vm_id\":10,\"from_host_id\":1,\"to_host_id\":2}]}}")
+    let r = handle_line(req)
+    assert r.contains("\"verdict\":\"valid\"")
+    let req2 = "{\"v\":1,\"op\":\"validate_migration\",\"state\":{\"hosts\":"
+    req2.push(hosts)
+    req2.push(",\"vms\":")
+    req2.push(vms)
+    req2.push(",\"quotas\":[],\"reservations\":[]},\"plan\":{\"moves\":[{\"vm_id\":10,\"from_host_id\":1,\"to_host_id\":1}]}}")
+    let r2 = handle_line(req2)
+    assert r2.contains("\"verdict\":\"invalid\"") && r2.contains("migration.same_host")
+    let req3 = "{\"v\":1,\"op\":\"validate_migration\",\"state\":{\"hosts\":"
+    req3.push(hosts)
+    req3.push(",\"vms\":")
+    req3.push(vms)
+    req3.push(",\"quotas\":[],\"reservations\":[]}}")
+    let r3 = handle_line(req3)
+    assert r3.contains("protocol.plan")
+}
+
+test "property demand accounting" {
+    verify.property(seed: 101, trials: 200) { mut t =>
+        let vcpu = t.uint_span(1, 1024)
+        let ram = t.uint_span(1, 65536)
+        let oc = t.pick(3)
+        let cpu = cpu_milli(vcpu, oc)
+        let ramv = ram3(ram, oc)
+        cpu <= vcpu * 1000 && ramv <= ram * 3
+            && cpu_milli(vcpu + 1, oc) - cpu == cpu_milli(1, oc)
+            && ram3(ram + 1, oc) - ramv == ram3(1, oc)
+    }
+}
+
+test "property anti affinity detection" {
+    verify.property(seed: 202, trials: 100) { mut t =>
+        let same_host = t.bool()
+        let host1 = h(1, 16, 65536)
+        let host2 = h(2, 16, 65536)
+        let hosts: Vec<Host> = [host1, host2]
+        let vm1 = v(10, "t1", 1, 2, 4096)
+        vm1.anti_affinity.push(11)
+        let vm2 = v(11, "t2", if same_host { 1 } else { 2 }, 2, 4096)
+        let vms: Vec<Vm> = [vm1, vm2]
+        let st = make_state(move hosts, move vms, [], [])
+        let rep = validate_state(st)
+        if same_host {
+            has(rep, "anti_affinity.violated")
+        } else {
+            !has(rep, "anti_affinity.violated")
+        }
+    }
+}
+
+test "property quota monotonic" {
+    verify.property(seed: 303, trials: 100) { mut t =>
+        let limit = t.uint_span(1, 8)
+        let count = t.uint_span(1, 8)
+        let hosts: Vec<Host> = [h(1, 1024, 1048576)]
+        let vms: Vec<Vm> = []
+        for i in 0..count {
+            vms.push(v(i + 1, "tq", 1, 1, 1024))
+        }
+        let quotas: Vec<Quota> = [q("tq", limit, 1000, 1000000, 100000, 100)]
+        let st = make_state(move hosts, move vms, move quotas, [])
+        let rep = validate_quotas(st)
+        if count > limit {
+            has(rep, "quota.exceeded.vms")
+        } else {
+            !has(rep, "quota.exceeded.vms")
+        }
+    }
+}

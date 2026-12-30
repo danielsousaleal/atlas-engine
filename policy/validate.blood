@@ -1,0 +1,793 @@
+namespace atlas.policy
+
+@derive(Copy, Eq, Show)
+pub struct HostUsage {
+    pub cpu_milli: u64
+    pub ram3: u64
+    pub storage_gb: u64
+    pub net_mbps: u64
+    pub gpu: u64
+    pub vram_mb: u64
+    pub active_vms: u64
+    pub pending_res: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct QuotaUsage {
+    pub vms: u64
+    pub vcpu: u64
+    pub ram_mb: u64
+    pub storage_gb: u64
+    pub gpu: u64
+}
+
+pub fn overcommit_valid(oc: u64) -> bool {
+    oc <= 2
+}
+
+pub fn cpu_milli(vcpu: u64, oc: u64) -> u64 {
+    match oc {
+        0 => vcpu * 1000,
+        1 => vcpu * 800,
+        _ => vcpu * 500,
+    }
+}
+
+pub fn ram3(ram_mb: u64, oc: u64) -> u64 {
+    if oc == 2 { ram_mb * 2 } else { ram_mb * 3 }
+}
+
+pub fn demand_of(vcpu: u64, ram_mb: u64, storage_gb: u64, net_mbps: u64,
+                 gpu: u64, vram_mb: u64, oc: u64) -> Demand {
+    Demand {
+        cpu_milli: cpu_milli(vcpu, oc),
+        ram3: ram3(ram_mb, oc),
+        storage_gb,
+        net_mbps,
+        gpu,
+        vram_mb,
+    }
+}
+
+pub fn add_violation(mut rep: CheckReport, code: str) {
+    if !rep.violations.contains(code) {
+        rep.violations.push(code.clone())
+    }
+}
+
+pub fn add_check(mut rep: CheckReport, n: u64) {
+    rep.checks += n
+}
+
+pub fn host_index_by_id(state: State, id: u64) -> Option<u64> {
+    for i in 0..state.hosts.len() {
+        if state.hosts[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn host_by_id(state: State, id: u64) -> Option<Host> {
+    match host_index_by_id(state, id) {
+        .Some(i) => .Some(state.hosts[i]),
+        .None => .None,
+    }
+}
+
+pub fn vm_index_by_id(state: State, id: u64) -> Option<u64> {
+    for i in 0..state.vms.len() {
+        if state.vms[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn quota_index_by_tenant(state: State, tenant: str) -> Option<u64> {
+    for i in 0..state.quotas.len() {
+        if state.quotas[i].tenant == tenant {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn is_active_vm_state(st: u64) -> bool {
+    st == 1 || st == 2
+}
+
+pub fn host_usage_for(state: State, host_id: u64) -> HostUsage {
+    let u = HostUsage {
+        cpu_milli: 0,
+        ram3: 0,
+        storage_gb: 0,
+        net_mbps: 0,
+        gpu: 0,
+        vram_mb: 0,
+        active_vms: 0,
+        pending_res: 0,
+    }
+    for i in 0..state.vms.len() {
+        let st = state.vms[i].state
+        if is_active_vm_state(st) && state.vms[i].host_id == host_id {
+            u.cpu_milli += cpu_milli(state.vms[i].vcpu, state.vms[i].overcommit)
+            u.ram3 += ram3(state.vms[i].ram_mb, state.vms[i].overcommit)
+            u.storage_gb += state.vms[i].storage_gb
+            u.net_mbps += state.vms[i].net_mbps
+            u.gpu += state.vms[i].gpu
+            u.vram_mb += state.vms[i].vram_mb
+            u.active_vms += 1
+        }
+    }
+    for i in 0..state.reservations.len() {
+        if state.reservations[i].pending && state.reservations[i].host_id == host_id {
+            u.cpu_milli += cpu_milli(state.reservations[i].vcpu, state.reservations[i].overcommit)
+            u.ram3 += ram3(state.reservations[i].ram_mb, state.reservations[i].overcommit)
+            u.storage_gb += state.reservations[i].storage_gb
+            u.net_mbps += state.reservations[i].net_mbps
+            u.gpu += state.reservations[i].gpu
+            u.vram_mb += state.reservations[i].vram_mb
+            u.pending_res += 1
+        }
+    }
+    u
+}
+
+pub fn tenant_usage(state: State, tenant: str) -> QuotaUsage {
+    let q = QuotaUsage { vms: 0, vcpu: 0, ram_mb: 0, storage_gb: 0, gpu: 0 }
+    for i in 0..state.vms.len() {
+        if state.vms[i].tenant == tenant {
+            let st = state.vms[i].state
+            if st != 3 && st != 4 {
+                q.vms += 1
+                q.vcpu += state.vms[i].vcpu
+                q.ram_mb += state.vms[i].ram_mb
+                q.storage_gb += state.vms[i].storage_gb
+                q.gpu += state.vms[i].gpu
+            }
+        }
+    }
+    q
+}
+
+pub fn check_duplicates(state: State, mut rep: CheckReport) {
+    for i in 0..state.hosts.len() {
+        for j in (i + 1)..state.hosts.len() {
+            if state.hosts[i].id == state.hosts[j].id {
+                add_violation(mut rep, "host.id.duplicate")
+            }
+            add_check(mut rep, 1)
+        }
+    }
+    for i in 0..state.vms.len() {
+        for j in (i + 1)..state.vms.len() {
+            if state.vms[i].id == state.vms[j].id {
+                add_violation(mut rep, "vm.id.duplicate")
+            }
+            add_check(mut rep, 1)
+        }
+    }
+    for i in 0..state.reservations.len() {
+        for j in (i + 1)..state.reservations.len() {
+            if state.reservations[i].id == state.reservations[j].id {
+                add_violation(mut rep, "reservation.id.duplicate")
+            }
+            add_check(mut rep, 1)
+        }
+    }
+    for i in 0..state.quotas.len() {
+        for j in (i + 1)..state.quotas.len() {
+            if state.quotas[i].tenant == state.quotas[j].tenant {
+                add_violation(mut rep, "quota.tenant.duplicate")
+            }
+            add_check(mut rep, 1)
+        }
+    }
+}
+
+pub fn check_quotas(state: State, mut rep: CheckReport) {
+    for qi in 0..state.quotas.len() {
+        let q = state.quotas[qi]
+        let u = tenant_usage(state, q.tenant)
+        if u.vms > q.max_vms { add_violation(mut rep, "quota.exceeded.vms") }
+        if u.vcpu > q.max_vcpu { add_violation(mut rep, "quota.exceeded.vcpu") }
+        if u.ram_mb > q.max_ram_mb { add_violation(mut rep, "quota.exceeded.ram_mb") }
+        if u.storage_gb > q.max_storage_gb { add_violation(mut rep, "quota.exceeded.storage_gb") }
+        if u.gpu > q.max_gpu { add_violation(mut rep, "quota.exceeded.gpu") }
+        add_check(mut rep, 6)
+    }
+}
+
+pub fn validate_quotas(state: State) -> CheckReport {
+    let rep = CheckReport { violations: [], checks: 0, mismatches: 0 }
+    check_quotas(state, mut rep)
+    rep
+}
+
+pub fn check_hosts_and_numa(state: State, mut rep: CheckReport) {
+    for hi in 0..state.hosts.len() {
+        let h = state.hosts[hi]
+        if h.threads == 0 || h.ram_mb == 0 {
+            add_violation(mut rep, "host.capacity.zero")
+        }
+        if h.numa_nodes == 0 {
+            add_violation(mut rep, "host.numa.invalid")
+        }
+        if !h.online {
+            let u = host_usage_for(state, h.id)
+            if u.active_vms > 0 || u.pending_res > 0 {
+                add_violation(mut rep, "host.offline.in_use")
+            }
+        }
+        let u = host_usage_for(state, h.id)
+        if u.cpu_milli > h.threads * 1000
+            || u.ram3 > h.ram_mb * 3
+            || u.storage_gb > h.storage_gb
+            || u.net_mbps > h.net_mbps
+            || u.gpu > h.gpu_count
+            || u.vram_mb > h.vram_mb {
+            add_violation(mut rep, "host.capacity.exceeded")
+        }
+        add_check(mut rep, 1)
+        for i in 0..state.vms.len() {
+            let st = state.vms[i].state
+            if !is_active_vm_state(st) || state.vms[i].host_id != h.id {
+                continue
+            }
+            if !state.vms[i].numa_strict || state.vms[i].numa_node < 0 {
+                continue
+            }
+            let node = state.vms[i].numa_node.to_u64()
+            if node >= h.numa_nodes || h.numa_nodes == 0 {
+                add_violation(mut rep, "numa.node.invalid")
+                add_check(mut rep, 1)
+                continue
+            }
+            let first = true
+            for j in 0..i {
+                let sj = state.vms[j].state
+                if is_active_vm_state(sj)
+                    && state.vms[j].host_id == h.id
+                    && state.vms[j].numa_strict
+                    && state.vms[j].numa_node >= 0
+                    && state.vms[j].numa_node.to_u64() == node {
+                    first = false
+                }
+            }
+            if !first {
+                continue
+            }
+            let node_cpu: u64 = 0
+            let node_ram3: u64 = 0
+            for j in 0..state.vms.len() {
+                let sj = state.vms[j].state
+                if is_active_vm_state(sj)
+                    && state.vms[j].host_id == h.id
+                    && state.vms[j].numa_strict
+                    && state.vms[j].numa_node >= 0
+                    && state.vms[j].numa_node.to_u64() == node {
+                    node_cpu += cpu_milli(state.vms[j].vcpu, state.vms[j].overcommit)
+                    node_ram3 += ram3(state.vms[j].ram_mb, state.vms[j].overcommit)
+                }
+            }
+            if node_cpu * h.numa_nodes > h.threads * 1000
+                || node_ram3 * h.numa_nodes > h.ram_mb * 3 {
+                add_violation(mut rep, "numa.node.exceeded")
+            }
+            add_check(mut rep, 1)
+        }
+    }
+}
+
+pub fn check_vms(state: State, mut rep: CheckReport) {
+    for i in 0..state.vms.len() {
+        let id = state.vms[i].id
+        let st = state.vms[i].state
+        let host_id = state.vms[i].host_id
+        if id == 0 { add_violation(mut rep, "vm.id.invalid") }
+        if st > 4 { add_violation(mut rep, "vm.state.invalid") }
+        if !overcommit_valid(state.vms[i].overcommit) {
+            add_violation(mut rep, "vm.overcommit.invalid")
+        }
+        if state.vms[i].vcpu == 0 || state.vms[i].ram_mb == 0 {
+            add_violation(mut rep, "vm.resources.invalid")
+        }
+        let active = is_active_vm_state(st)
+        if active {
+            if host_id == 0 {
+                add_violation(mut rep, "vm.host.missing")
+            } else {
+                match host_by_id(state, host_id) {
+                    .Some(h) => {
+                        if !h.online { add_violation(mut rep, "vm.host.offline") }
+                    },
+                    .None => add_violation(mut rep, "vm.host.missing"),
+                }
+            }
+        } else if host_id != 0 {
+            add_violation(mut rep, "vm.inactive.host_set")
+        }
+        add_check(mut rep, 1)
+        for k in 0..state.vms[i].affinity.len() {
+            let ref_id = state.vms[i].affinity[k]
+            if ref_id == id {
+                add_violation(mut rep, "affinity.self")
+                continue
+            }
+            match vm_index_by_id(state, ref_id) {
+                .Some(j) => {
+                    let j_active = is_active_vm_state(state.vms[j].state)
+                    if !j_active {
+                        add_violation(mut rep, "affinity.inactive_peer")
+                    } else if active && state.vms[j].host_id != host_id {
+                        add_violation(mut rep, "affinity.violated")
+                    }
+                },
+                .None => add_violation(mut rep, "affinity.missing"),
+            }
+            add_check(mut rep, 1)
+        }
+        for k in 0..state.vms[i].anti_affinity.len() {
+            let ref_id = state.vms[i].anti_affinity[k]
+            if ref_id == id {
+                add_violation(mut rep, "anti_affinity.self")
+                continue
+            }
+            match vm_index_by_id(state, ref_id) {
+                .Some(j) => {
+                    let j_active = is_active_vm_state(state.vms[j].state)
+                    if active && j_active && state.vms[j].host_id == host_id {
+                        add_violation(mut rep, "anti_affinity.violated")
+                    }
+                },
+                .None => add_violation(mut rep, "anti_affinity.missing"),
+            }
+            add_check(mut rep, 1)
+        }
+    }
+}
+
+pub fn check_reservations(state: State, mut rep: CheckReport) {
+    for ri in 0..state.reservations.len() {
+        let r = state.reservations[ri]
+        if r.id == 0 { add_violation(mut rep, "reservation.id.invalid") }
+        if !overcommit_valid(r.overcommit) {
+            add_violation(mut rep, "reservation.overcommit.invalid")
+        }
+        if r.vcpu == 0 || r.ram_mb == 0 {
+            add_violation(mut rep, "reservation.resources.invalid")
+        }
+        if r.pending {
+            if r.host_id == 0 {
+                add_violation(mut rep, "reservation.host.missing")
+            } else {
+                match host_by_id(state, r.host_id) {
+                    .Some(h) => {
+                        if !h.online { add_violation(mut rep, "reservation.host.offline") }
+                    },
+                    .None => add_violation(mut rep, "reservation.host.missing"),
+                }
+            }
+            for rj in (ri + 1)..state.reservations.len() {
+                let r2 = state.reservations[rj]
+                if r2.pending && r2.vm_id == r.vm_id && r.vm_id != 0 {
+                    add_violation(mut rep, "reservation.duplicate.vm")
+                }
+            }
+            match vm_index_by_id(state, r.vm_id) {
+                .Some(vi) => {
+                    let st = state.vms[vi].state
+                    if is_active_vm_state(st) && state.vms[vi].host_id == r.host_id {
+                        add_violation(mut rep, "reservation.redundant")
+                    }
+                },
+                .None => (),
+            }
+            add_check(mut rep, 1)
+        }
+        add_check(mut rep, 1)
+    }
+}
+
+pub fn audit_reported(state: State, mut rep: CheckReport) {
+    let total_hosts = state.hosts.len()
+    let total_vms = state.vms.len()
+    let active_hosts: u64 = 0
+    let placed_vms: u64 = 0
+    let pending_res: u64 = 0
+    let used_cpu_milli: u64 = 0
+    let used_ram3: u64 = 0
+    let used_storage: u64 = 0
+    for hi in 0..state.hosts.len() {
+        let u = host_usage_for(state, state.hosts[hi].id)
+        if u.active_vms > 0 { active_hosts += 1 }
+    }
+    for vi in 0..state.vms.len() {
+        if is_active_vm_state(state.vms[vi].state) {
+            placed_vms += 1
+            used_cpu_milli += cpu_milli(state.vms[vi].vcpu, state.vms[vi].overcommit)
+            used_ram3 += ram3(state.vms[vi].ram_mb, state.vms[vi].overcommit)
+            used_storage += state.vms[vi].storage_gb
+        }
+    }
+    for ri in 0..state.reservations.len() {
+        if state.reservations[ri].pending { pending_res += 1 }
+    }
+    if state.reported.total_hosts != total_hosts {
+        add_violation(mut rep, "reported.mismatch.total_hosts")
+        rep.mismatches += 1
+    }
+    if state.reported.total_vms != total_vms {
+        add_violation(mut rep, "reported.mismatch.total_vms")
+        rep.mismatches += 1
+    }
+    if state.reported.active_hosts != active_hosts {
+        add_violation(mut rep, "reported.mismatch.active_hosts")
+        rep.mismatches += 1
+    }
+    if state.reported.placed_vms != placed_vms {
+        add_violation(mut rep, "reported.mismatch.placed_vms")
+        rep.mismatches += 1
+    }
+    if state.reported.pending_reservations != pending_res {
+        add_violation(mut rep, "reported.mismatch.pending_reservations")
+        rep.mismatches += 1
+    }
+    let exp_cpu: f64 = used_cpu_milli.to_f64() / 1000.0
+    let d_cpu: f64 = state.reported.total_used_cpu - exp_cpu
+    if d_cpu < -0.01 || d_cpu > 0.01 {
+        add_violation(mut rep, "reported.mismatch.total_used_cpu")
+        rep.mismatches += 1
+    }
+    let exp_ram: f64 = used_ram3.to_f64() / 3.0
+    let d_ram: f64 = state.reported.total_used_ram_mb - exp_ram
+    if d_ram < -1.0 || d_ram > 1.0 {
+        add_violation(mut rep, "reported.mismatch.total_used_ram_mb")
+        rep.mismatches += 1
+    }
+    let exp_st: f64 = used_storage.to_f64()
+    let d_st: f64 = state.reported.total_used_storage_gb - exp_st
+    if d_st < -0.01 || d_st > 0.01 {
+        add_violation(mut rep, "reported.mismatch.total_used_storage_gb")
+        rep.mismatches += 1
+    }
+    add_check(mut rep, 8)
+}
+
+pub fn validate_state(state: State) -> CheckReport {
+    let rep = CheckReport { violations: [], checks: 0, mismatches: 0 }
+    check_duplicates(state, mut rep)
+    check_vms(state, mut rep)
+    check_quotas(state, mut rep)
+    check_hosts_and_numa(state, mut rep)
+    check_reservations(state, mut rep)
+    audit_reported(state, mut rep)
+    rep
+}
+
+pub fn validate_state_without_audit(state: State) -> CheckReport {
+    let rep = CheckReport { violations: [], checks: 0, mismatches: 0 }
+    check_duplicates(state, mut rep)
+    check_vms(state, mut rep)
+    check_quotas(state, mut rep)
+    check_hosts_and_numa(state, mut rep)
+    check_reservations(state, mut rep)
+    rep
+}
+
+pub fn host_can_admit(state: State, h: Host, p: ProposedVm, d: Demand) -> bool {
+    let u = host_usage_for(state, h.id)
+    if u.cpu_milli + d.cpu_milli > h.threads * 1000 { return false }
+    if u.ram3 + d.ram3 > h.ram_mb * 3 { return false }
+    if u.storage_gb + d.storage_gb > h.storage_gb { return false }
+    if u.net_mbps + d.net_mbps > h.net_mbps { return false }
+    if u.gpu + d.gpu > h.gpu_count { return false }
+    if u.vram_mb + d.vram_mb > h.vram_mb { return false }
+    for k in 0..p.anti_affinity.len() {
+        let ref_id = p.anti_affinity[k]
+        match vm_index_by_id(state, ref_id) {
+            .Some(j) => {
+                let st = state.vms[j].state
+                if is_active_vm_state(st) && state.vms[j].host_id == h.id {
+                    return false
+                }
+            },
+            .None => (),
+        }
+    }
+    if p.numa_strict && p.numa_node >= 0 {
+        let node = p.numa_node.to_u64()
+        if h.numa_nodes == 0 || node >= h.numa_nodes { return false }
+        let node_cpu: u64 = 0
+        let node_ram3: u64 = 0
+        for j in 0..state.vms.len() {
+            let st = state.vms[j].state
+            if is_active_vm_state(st)
+                && state.vms[j].host_id == h.id
+                && state.vms[j].numa_strict
+                && state.vms[j].numa_node >= 0
+                && state.vms[j].numa_node.to_u64() == node {
+                node_cpu += cpu_milli(state.vms[j].vcpu, state.vms[j].overcommit)
+                node_ram3 += ram3(state.vms[j].ram_mb, state.vms[j].overcommit)
+            }
+        }
+        if (node_cpu + d.cpu_milli) * h.numa_nodes > h.threads * 1000 { return false }
+        if (node_ram3 + d.ram3) * h.numa_nodes > h.ram_mb * 3 { return false }
+    }
+    true
+}
+
+pub fn validate_admission(state: State, p: ProposedVm) -> CheckReport {
+    let rep = CheckReport { violations: [], checks: 0, mismatches: 0 }
+    if p.id == 0 { add_violation(mut rep, "admit.id.invalid") }
+    if p.tenant.len() == 0 { add_violation(mut rep, "admit.tenant.empty") }
+    if p.vcpu == 0 || p.ram_mb == 0 { add_violation(mut rep, "admit.resources.invalid") }
+    if !overcommit_valid(p.overcommit) { add_violation(mut rep, "admit.overcommit.invalid") }
+    if p.priority > 3 { add_violation(mut rep, "admit.priority.invalid") }
+    if p.numa_strict && p.numa_node < 0 {
+        add_violation(mut rep, "admit.numa.invalid")
+    }
+    add_check(mut rep, 1)
+    match vm_index_by_id(state, p.id) {
+        .Some(_) => add_violation(mut rep, "admit.duplicate_id"),
+        .None => (),
+    }
+    for k in 0..p.affinity.len() {
+        let ref_id = p.affinity[k]
+        if ref_id == p.id {
+            add_violation(mut rep, "admit.affinity.self")
+            continue
+        }
+        match vm_index_by_id(state, ref_id) {
+            .Some(j) => {
+                if !is_active_vm_state(state.vms[j].state) {
+                    add_violation(mut rep, "admit.affinity.inactive")
+                }
+            },
+            .None => add_violation(mut rep, "admit.affinity.missing"),
+        }
+        add_check(mut rep, 1)
+    }
+    for k in 0..p.anti_affinity.len() {
+        let ref_id = p.anti_affinity[k]
+        if ref_id == p.id {
+            add_violation(mut rep, "admit.anti.self")
+            continue
+        }
+        match vm_index_by_id(state, ref_id) {
+            .Some(_) => (),
+            .None => add_violation(mut rep, "admit.anti.missing"),
+        }
+        add_check(mut rep, 1)
+    }
+    match quota_index_by_tenant(state, p.tenant) {
+        .Some(qi) => {
+            let q = state.quotas[qi]
+            let u = tenant_usage(state, p.tenant)
+            if u.vms + 1 > q.max_vms { add_violation(mut rep, "quota.exceeded.vms") }
+            if u.vcpu + p.vcpu > q.max_vcpu { add_violation(mut rep, "quota.exceeded.vcpu") }
+            if u.ram_mb + p.ram_mb > q.max_ram_mb { add_violation(mut rep, "quota.exceeded.ram_mb") }
+            if u.storage_gb + p.storage_gb > q.max_storage_gb { add_violation(mut rep, "quota.exceeded.storage_gb") }
+            if u.gpu + p.gpu > q.max_gpu { add_violation(mut rep, "quota.exceeded.gpu") }
+            add_check(mut rep, 6)
+        },
+        .None => add_check(mut rep, 1),
+    }
+    let d = demand_of(p.vcpu, p.ram_mb, p.storage_gb, p.net_mbps, p.gpu, p.vram_mb, p.overcommit)
+    let any_fit = false
+    if p.affinity.len() > 0 {
+        let anchor_id = p.affinity[0]
+        match vm_index_by_id(state, anchor_id) {
+            .Some(ai) => {
+                let anchor_host = state.vms[ai].host_id
+                let consistent = true
+                for k in 1..p.affinity.len() {
+                    match vm_index_by_id(state, p.affinity[k]) {
+                        .Some(j) => {
+                            if state.vms[j].host_id != anchor_host { consistent = false }
+                        },
+                        .None => (),
+                    }
+                }
+                if !consistent {
+                    add_violation(mut rep, "admit.affinity.conflict")
+                } else {
+                    match host_by_id(state, anchor_host) {
+                        .Some(h) => {
+                            let fits = host_can_admit(state, h, p, d)
+                            if fits { any_fit = true }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    } else {
+        for hi in 0..state.hosts.len() {
+            let h = state.hosts[hi]
+            if !h.online { continue }
+            if host_can_admit(state, h, p, d) {
+                any_fit = true
+                break
+            }
+        }
+    }
+    if !any_fit && p.affinity.len() == 0 {
+        add_violation(mut rep, "admit.no_capacity")
+    }
+    if !any_fit && p.affinity.len() > 0 && !rep.violations.contains("admit.affinity.conflict") {
+        add_violation(mut rep, "admit.no_capacity")
+    }
+    add_check(mut rep, 1)
+    rep
+}
+
+pub fn final_host_of(state: State, plan: Plan, vm_id: u64, current_host: u64) -> u64 {
+    for i in 0..plan.moves.len() {
+        if plan.moves[i].vm_id == vm_id {
+            return plan.moves[i].to_host_id
+        }
+    }
+    current_host
+}
+
+pub fn validate_migration(state: State, plan: Plan) -> CheckReport {
+    let rep = CheckReport { violations: [], checks: 0, mismatches: 0 }
+    for i in 0..plan.moves.len() {
+        for j in (i + 1)..plan.moves.len() {
+            if plan.moves[i].vm_id == plan.moves[j].vm_id {
+                add_violation(mut rep, "migration.vm_duplicate")
+            }
+            add_check(mut rep, 1)
+        }
+        let mv = plan.moves[i]
+        match vm_index_by_id(state, mv.vm_id) {
+            .Some(vi) => {
+                let st = state.vms[vi].state
+                if st != 1 {
+                    add_violation(mut rep, "migration.vm.not_running")
+                }
+                if state.vms[vi].host_id != mv.from_host_id {
+                    add_violation(mut rep, "migration.from_mismatch")
+                }
+            },
+            .None => add_violation(mut rep, "migration.vm.missing"),
+        }
+        match host_by_id(state, mv.to_host_id) {
+            .Some(h) => {
+                if !h.online { add_violation(mut rep, "migration.to.offline") }
+                if mv.to_host_id == mv.from_host_id {
+                    add_violation(mut rep, "migration.same_host")
+                }
+            },
+            .None => add_violation(mut rep, "migration.to.invalid"),
+        }
+        add_check(mut rep, 1)
+    }
+    for hi in 0..state.hosts.len() {
+        let h = state.hosts[hi]
+        let used_cpu: u64 = 0
+        let used_ram3: u64 = 0
+        let used_storage: u64 = 0
+        let used_net: u64 = 0
+        let used_gpu: u64 = 0
+        let used_vram: u64 = 0
+        for vi in 0..state.vms.len() {
+            let st = state.vms[vi].state
+            if !is_active_vm_state(st) { continue }
+            let fh = final_host_of(state, plan, state.vms[vi].id, state.vms[vi].host_id)
+            if fh == h.id {
+                used_cpu += cpu_milli(state.vms[vi].vcpu, state.vms[vi].overcommit)
+                used_ram3 += ram3(state.vms[vi].ram_mb, state.vms[vi].overcommit)
+                used_storage += state.vms[vi].storage_gb
+                used_net += state.vms[vi].net_mbps
+                used_gpu += state.vms[vi].gpu
+                used_vram += state.vms[vi].vram_mb
+            }
+        }
+        for ri in 0..state.reservations.len() {
+            let r = state.reservations[ri]
+            if r.pending && r.host_id == h.id {
+                used_cpu += cpu_milli(r.vcpu, r.overcommit)
+                used_ram3 += ram3(r.ram_mb, r.overcommit)
+                used_storage += r.storage_gb
+                used_net += r.net_mbps
+                used_gpu += r.gpu
+                used_vram += r.vram_mb
+            }
+        }
+        if used_cpu > h.threads * 1000
+            || used_ram3 > h.ram_mb * 3
+            || used_storage > h.storage_gb
+            || used_net > h.net_mbps
+            || used_gpu > h.gpu_count
+            || used_vram > h.vram_mb {
+            add_violation(mut rep, "migration.capacity.exceeded")
+        }
+        add_check(mut rep, 1)
+        for i in 0..state.vms.len() {
+            let st = state.vms[i].state
+            if !is_active_vm_state(st) { continue }
+            if state.vms[i].host_id != h.id {
+                let fh_i = final_host_of(state, plan, state.vms[i].id, state.vms[i].host_id)
+                if fh_i != h.id { continue }
+            }
+            let fh_i = final_host_of(state, plan, state.vms[i].id, state.vms[i].host_id)
+            if !state.vms[i].numa_strict || state.vms[i].numa_node < 0 { continue }
+            let node = state.vms[i].numa_node.to_u64()
+            if node >= h.numa_nodes || h.numa_nodes == 0 {
+                add_violation(mut rep, "migration.numa.node_invalid")
+                add_check(mut rep, 1)
+                continue
+            }
+            let first = true
+            for j in 0..i {
+                let sj = state.vms[j].state
+                if !is_active_vm_state(sj) { continue }
+                let fh_j = final_host_of(state, plan, state.vms[j].id, state.vms[j].host_id)
+                if fh_j != h.id { continue }
+                if state.vms[j].numa_strict && state.vms[j].numa_node >= 0
+                    && state.vms[j].numa_node.to_u64() == node {
+                    first = false
+                }
+            }
+            if !first { continue }
+            let node_cpu: u64 = 0
+            let node_ram3: u64 = 0
+            for j in 0..state.vms.len() {
+                let sj = state.vms[j].state
+                if !is_active_vm_state(sj) { continue }
+                let fh_j = final_host_of(state, plan, state.vms[j].id, state.vms[j].host_id)
+                if fh_j != h.id { continue }
+                if state.vms[j].numa_strict && state.vms[j].numa_node >= 0
+                    && state.vms[j].numa_node.to_u64() == node {
+                    node_cpu += cpu_milli(state.vms[j].vcpu, state.vms[j].overcommit)
+                    node_ram3 += ram3(state.vms[j].ram_mb, state.vms[j].overcommit)
+                }
+            }
+            if node_cpu * h.numa_nodes > h.threads * 1000
+                || node_ram3 * h.numa_nodes > h.ram_mb * 3 {
+                add_violation(mut rep, "migration.numa.exceeded")
+            }
+            add_check(mut rep, 1)
+        }
+    }
+    for i in 0..state.vms.len() {
+        let st = state.vms[i].state
+        if !is_active_vm_state(st) { continue }
+        let fi = final_host_of(state, plan, state.vms[i].id, state.vms[i].host_id)
+        for k in 0..state.vms[i].affinity.len() {
+            let ref_id = state.vms[i].affinity[k]
+            match vm_index_by_id(state, ref_id) {
+                .Some(j) => {
+                    let stj = state.vms[j].state
+                    if is_active_vm_state(stj) {
+                        let fj = final_host_of(state, plan, state.vms[j].id, state.vms[j].host_id)
+                        if fj != fi { add_violation(mut rep, "migration.affinity.violated") }
+                    } else {
+                        add_violation(mut rep, "migration.affinity.inactive_peer")
+                    }
+                },
+                .None => add_violation(mut rep, "migration.affinity.missing"),
+            }
+            add_check(mut rep, 1)
+        }
+        for k in 0..state.vms[i].anti_affinity.len() {
+            let ref_id = state.vms[i].anti_affinity[k]
+            match vm_index_by_id(state, ref_id) {
+                .Some(j) => {
+                    let stj = state.vms[j].state
+                    if is_active_vm_state(stj) {
+                        let fj = final_host_of(state, plan, state.vms[j].id, state.vms[j].host_id)
+                        if fj == fi { add_violation(mut rep, "migration.anti_affinity.violated") }
+                    }
+                },
+                .None => add_violation(mut rep, "migration.anti_affinity.missing"),
+            }
+            add_check(mut rep, 1)
+        }
+    }
+    rep
+}

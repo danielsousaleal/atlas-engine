@@ -1,0 +1,407 @@
+namespace atlas.policy
+
+priv fn req_u64(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let f = std.json.Cursor.field(c, key)?
+    std.json.Cursor.as_u64(f)?
+}
+
+priv fn req_i64(c: std.json.Cursor, key: str) -> i64 fails { std.json.Bad } {
+    let f = std.json.Cursor.field(c, key)?
+    std.json.Cursor.as_i64(f)?
+}
+
+priv fn req_bool(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let f = std.json.Cursor.field(c, key)?
+    std.json.Cursor.as_bool(f)?
+}
+
+priv fn req_f64(c: std.json.Cursor, key: str) -> f64 fails { std.json.Bad } {
+    let f = std.json.Cursor.field(c, key)?
+    std.json.Cursor.as_f64(f)?
+}
+
+priv fn req_str(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let f = std.json.Cursor.field(c, key)?
+    std.json.Cursor.as_str(f)?
+}
+
+priv fn opt_u64(c: std.json.Cursor, key: str, fb: u64) -> u64 fails { std.json.Bad } {
+    match std.json.Cursor.get_field(c, key)? {
+        .Some(f) => std.json.Cursor.as_u64(f) ?? fb,
+        .None => fb,
+    }
+}
+
+priv fn opt_i64(c: std.json.Cursor, key: str, fb: i64) -> i64 fails { std.json.Bad } {
+    match std.json.Cursor.get_field(c, key)? {
+        .Some(f) => std.json.Cursor.as_i64(f) ?? fb,
+        .None => fb,
+    }
+}
+
+priv fn opt_bool(c: std.json.Cursor, key: str, fb: bool) -> bool fails { std.json.Bad } {
+    match std.json.Cursor.get_field(c, key)? {
+        .Some(f) => std.json.Cursor.as_bool(f) ?? fb,
+        .None => fb,
+    }
+}
+
+priv fn opt_f64(c: std.json.Cursor, key: str, fb: f64) -> f64 fails { std.json.Bad } {
+    match std.json.Cursor.get_field(c, key)? {
+        .Some(f) => std.json.Cursor.as_f64(f) ?? fb,
+        .None => fb,
+    }
+}
+
+priv fn opt_str(c: std.json.Cursor, key: str, fb: str) -> str fails { std.json.Bad } {
+    match std.json.Cursor.get_field(c, key)? {
+        .Some(f) => (try { std.json.Cursor.as_str(f)? } catch { std.json.Bad { .. } => fb.clone() }),
+        .None => fb.clone(),
+    }
+}
+
+priv fn opt_u64_array(c: std.json.Cursor, key: str) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    match std.json.Cursor.get_field(c, key)? {
+        .Some(arr) => {
+            let it = arr
+            loop {
+                let nxt: Option<std.json.Cursor> = std.json.Cursor.next_elem(mut it)?
+                match nxt {
+                    .Some(el) => out.push(std.json.Cursor.as_u64(el)?),
+                    .None => break,
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn parse_host(c: std.json.Cursor) -> Host fails { std.json.Bad } {
+    Host {
+        id: req_u64(c, "id")?,
+        threads: opt_u64(c, "threads", 0)?,
+        ram_mb: opt_u64(c, "ram_mb", 0)?,
+        storage_gb: opt_u64(c, "storage_gb", 0)?,
+        net_mbps: opt_u64(c, "net_mbps", 0)?,
+        gpu_count: opt_u64(c, "gpu_count", 0)?,
+        vram_mb: opt_u64(c, "vram_mb", 0)?,
+        numa_nodes: opt_u64(c, "numa_nodes", 1)?,
+        online: opt_bool(c, "online", true)?,
+        failure_domain: opt_u64(c, "failure_domain", 0)?,
+    }
+}
+
+priv fn parse_hosts(arr: std.json.Cursor) -> Vec<Host> fails { std.json.Bad } {
+    let out: Vec<Host> = []
+    let it = arr
+    loop {
+        let nxt: Option<std.json.Cursor> = std.json.Cursor.next_elem(mut it)?
+        match nxt {
+            .Some(el) => out.push(parse_host(el)?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn parse_vm(c: std.json.Cursor) -> Vm fails { std.json.Bad } {
+    Vm {
+        id: req_u64(c, "id")?,
+        tenant: opt_str(c, "tenant", "")?,
+        priority: opt_u64(c, "priority", 0)?,
+        state: opt_u64(c, "state", 0)?,
+        host_id: opt_u64(c, "host_id", 0)?,
+        vcpu: opt_u64(c, "vcpu", 0)?,
+        ram_mb: opt_u64(c, "ram_mb", 0)?,
+        storage_gb: opt_u64(c, "storage_gb", 0)?,
+        net_mbps: opt_u64(c, "net_mbps", 0)?,
+        gpu: opt_u64(c, "gpu", 0)?,
+        vram_mb: opt_u64(c, "vram_mb", 0)?,
+        overcommit: opt_u64(c, "overcommit", 0)?,
+        numa_strict: opt_bool(c, "numa_strict", false)?,
+        numa_node: opt_i64(c, "numa_node", -1)?,
+        affinity: opt_u64_array(c, "affinity")?,
+        anti_affinity: opt_u64_array(c, "anti_affinity")?,
+    }
+}
+
+priv fn parse_vms(arr: std.json.Cursor) -> Vec<Vm> fails { std.json.Bad } {
+    let out: Vec<Vm> = []
+    let it = arr
+    loop {
+        let nxt: Option<std.json.Cursor> = std.json.Cursor.next_elem(mut it)?
+        match nxt {
+            .Some(el) => out.push(parse_vm(el)?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn parse_quota(c: std.json.Cursor) -> Quota fails { std.json.Bad } {
+    Quota {
+        tenant: opt_str(c, "tenant", "")?,
+        max_vms: opt_u64(c, "max_vms", 0)?,
+        max_vcpu: opt_u64(c, "max_vcpu", 0)?,
+        max_ram_mb: opt_u64(c, "max_ram_mb", 0)?,
+        max_storage_gb: opt_u64(c, "max_storage_gb", 0)?,
+        max_gpu: opt_u64(c, "max_gpu", 0)?,
+    }
+}
+
+priv fn parse_quotas(arr: std.json.Cursor) -> Vec<Quota> fails { std.json.Bad } {
+    let out: Vec<Quota> = []
+    let it = arr
+    loop {
+        let nxt: Option<std.json.Cursor> = std.json.Cursor.next_elem(mut it)?
+        match nxt {
+            .Some(el) => out.push(parse_quota(el)?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn parse_reservation(c: std.json.Cursor) -> Reservation fails { std.json.Bad } {
+    Reservation {
+        id: opt_u64(c, "id", 0)?,
+        vm_id: opt_u64(c, "vm_id", 0)?,
+        host_id: opt_u64(c, "host_id", 0)?,
+        vcpu: opt_u64(c, "vcpu", 0)?,
+        ram_mb: opt_u64(c, "ram_mb", 0)?,
+        storage_gb: opt_u64(c, "storage_gb", 0)?,
+        net_mbps: opt_u64(c, "net_mbps", 0)?,
+        gpu: opt_u64(c, "gpu", 0)?,
+        vram_mb: opt_u64(c, "vram_mb", 0)?,
+        overcommit: opt_u64(c, "overcommit", 0)?,
+        pending: opt_bool(c, "pending", true)?,
+    }
+}
+
+priv fn parse_reservations(arr: std.json.Cursor) -> Vec<Reservation> fails { std.json.Bad } {
+    let out: Vec<Reservation> = []
+    let it = arr
+    loop {
+        let nxt: Option<std.json.Cursor> = std.json.Cursor.next_elem(mut it)?
+        match nxt {
+            .Some(el) => out.push(parse_reservation(el)?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn parse_reported(c: std.json.Cursor) -> Reported fails { std.json.Bad } {
+    Reported {
+        total_hosts: opt_u64(c, "total_hosts", 0)?,
+        total_vms: opt_u64(c, "total_vms", 0)?,
+        active_hosts: opt_u64(c, "active_hosts", 0)?,
+        placed_vms: opt_u64(c, "placed_vms", 0)?,
+        pending_reservations: opt_u64(c, "pending_reservations", 0)?,
+        total_used_cpu: opt_f64(c, "total_used_cpu", 0.0)?,
+        total_used_ram_mb: opt_f64(c, "total_used_ram_mb", 0.0)?,
+        total_used_storage_gb: opt_f64(c, "total_used_storage_gb", 0.0)?,
+    }
+}
+
+priv fn parse_state_from(c: std.json.Cursor) -> State fails { std.json.Bad } {
+    let hosts = parse_hosts(std.json.Cursor.field(c, "hosts")?)?
+    let vms = parse_vms(std.json.Cursor.field(c, "vms")?)?
+    let quotas: Vec<Quota> = match std.json.Cursor.get_field(c, "quotas")? {
+        .Some(qc) => parse_quotas(qc)?,
+        .None => [],
+    }
+    let reservations: Vec<Reservation> = match std.json.Cursor.get_field(c, "reservations")? {
+        .Some(rc) => parse_reservations(rc)?,
+        .None => [],
+    }
+    let reported: Reported = match std.json.Cursor.get_field(c, "reported")? {
+        .Some(rc) => parse_reported(rc)?,
+        .None => Reported {
+            total_hosts: 0,
+            total_vms: 0,
+            active_hosts: 0,
+            placed_vms: 0,
+            pending_reservations: 0,
+            total_used_cpu: 0.0,
+            total_used_ram_mb: 0.0,
+            total_used_storage_gb: 0.0,
+        },
+    }
+    State { hosts, vms, quotas, reservations, reported }
+}
+
+priv fn parse_proposed(c: std.json.Cursor) -> ProposedVm fails { std.json.Bad } {
+    ProposedVm {
+        id: req_u64(c, "id")?,
+        tenant: opt_str(c, "tenant", "")?,
+        priority: opt_u64(c, "priority", 0)?,
+        vcpu: opt_u64(c, "vcpu", 0)?,
+        ram_mb: opt_u64(c, "ram_mb", 0)?,
+        storage_gb: opt_u64(c, "storage_gb", 0)?,
+        net_mbps: opt_u64(c, "net_mbps", 0)?,
+        gpu: opt_u64(c, "gpu", 0)?,
+        vram_mb: opt_u64(c, "vram_mb", 0)?,
+        overcommit: opt_u64(c, "overcommit", 0)?,
+        numa_strict: opt_bool(c, "numa_strict", false)?,
+        numa_node: opt_i64(c, "numa_node", -1)?,
+        affinity: opt_u64_array(c, "affinity")?,
+        anti_affinity: opt_u64_array(c, "anti_affinity")?,
+    }
+}
+
+priv fn parse_move(c: std.json.Cursor) -> Move fails { std.json.Bad } {
+    Move {
+        vm_id: req_u64(c, "vm_id")?,
+        from_host_id: req_u64(c, "from_host_id")?,
+        to_host_id: req_u64(c, "to_host_id")?,
+    }
+}
+
+priv fn parse_moves(arr: std.json.Cursor) -> Vec<Move> fails { std.json.Bad } {
+    let out: Vec<Move> = []
+    let it = arr
+    loop {
+        let nxt: Option<std.json.Cursor> = std.json.Cursor.next_elem(mut it)?
+        match nxt {
+            .Some(el) => out.push(parse_move(el)?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn get_state(cur: std.json.Cursor) -> Option<State> {
+    let sc: Option<std.json.Cursor> = std.json.Cursor.get_field(cur, "state") ?? Option.None
+    match sc {
+        .Some(c) => try { Option.Some(parse_state_from(c)?) } catch { std.json.Bad { .. } => Option.None },
+        .None => Option.None,
+    }
+}
+
+priv fn get_proposed(cur: std.json.Cursor) -> Option<ProposedVm> {
+    let vc: Option<std.json.Cursor> = std.json.Cursor.get_field(cur, "vm") ?? Option.None
+    match vc {
+        .Some(c) => try { Option.Some(parse_proposed(c)?) } catch { std.json.Bad { .. } => Option.None },
+        .None => Option.None,
+    }
+}
+
+priv fn get_plan(cur: std.json.Cursor) -> Option<Plan> {
+    let pc: Option<std.json.Cursor> = std.json.Cursor.get_field(cur, "plan") ?? Option.None
+    match pc {
+        .Some(c) => try { Option.Some(parse_plan_from(c)?) } catch { std.json.Bad { .. } => Option.None },
+        .None => Option.None,
+    }
+}
+
+priv fn parse_plan_from(c: std.json.Cursor) -> Plan fails { std.json.Bad } {
+    let moves: Vec<Move> = match std.json.Cursor.get_field(c, "moves")? {
+        .Some(mc) => parse_moves(mc)?,
+        .None => [],
+    }
+    Plan { moves }
+}
+
+pub fn reply_json(op: str, ok: bool, verdict: str, move reasons: Vec<str>, checks: u64, mismatches: u64) -> str {
+    let reply = Reply {
+        v: 1,
+        op: op.clone(),
+        ok,
+        verdict: verdict.clone(),
+        reasons,
+        checks,
+        mismatches,
+    }
+    std.json.encode(reply)
+}
+
+pub fn reply_error(op: str, code: str) -> str {
+    let reasons: Vec<str> = [code.clone()]
+    reply_json(op, false, "error", move reasons, 0, 0)
+}
+
+priv fn report_reply(op: str, rep: CheckReport, ok_verdict: str, bad_verdict: str) -> str {
+    let ok = rep.violations.len() == 0 && rep.mismatches == 0
+    if ok {
+        reply_json(op, true, ok_verdict, rep.violations.clone(), rep.checks, rep.mismatches)
+    } else {
+        reply_json(op, false, bad_verdict, rep.violations.clone(), rep.checks, rep.mismatches)
+    }
+}
+
+priv fn valid_json_object(cur: std.json.Cursor) -> bool {
+    try {
+        let it = cur
+        loop {
+            let nxt: Option<std.json.Field> = std.json.Cursor.next_field(mut it)?
+            match nxt {
+                .Some(f) => {
+                    let vc = f.value
+                    std.json.Cursor.skip_value(mut vc)?
+                },
+                .None => break,
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+pub fn handle_line(line: str) -> str {
+    let cur = std.json.Cursor.new(line)
+    let is_obj = try { cur.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj || !valid_json_object(cur) {
+        return reply_error("", "protocol.malformed")
+    }
+    let v: u64 = std.json.Cursor.u64_or(cur, "v", 0) ?? 0
+    let op: str = std.json.Cursor.str_or(cur, "op", "") ?? "".clone()
+    if v != 1 {
+        return reply_error(op, "protocol.version")
+    }
+    match op {
+        "ping" => reply_json(op, true, "ok", [], 1, 0),
+        "version" => {
+            let reasons: Vec<str> = ["atlas-policy/1"]
+            reply_json(op, true, "ok", move reasons, 1, 0)
+        },
+        "validate" => {
+            match get_state(cur) {
+                .Some(state) => report_reply(op, validate_state(state), "valid", "invalid"),
+                .None => reply_error(op, "protocol.state"),
+            }
+        },
+        "audit" => {
+            match get_state(cur) {
+                .Some(state) => report_reply(op, validate_state(state), "consistent", "inconsistent"),
+                .None => reply_error(op, "protocol.state"),
+            }
+        },
+        "validate_quota" => {
+            match get_state(cur) {
+                .Some(state) => report_reply(op, validate_quotas(state), "valid", "invalid"),
+                .None => reply_error(op, "protocol.state"),
+            }
+        },
+        "admit" => {
+            match get_state(cur) {
+                .Some(state) => match get_proposed(cur) {
+                    .Some(p) => report_reply(op, validate_admission(state, p), "allow", "deny"),
+                    .None => reply_error(op, "protocol.vm"),
+                },
+                .None => reply_error(op, "protocol.state"),
+            }
+        },
+        "validate_migration" => {
+            match get_state(cur) {
+                .Some(state) => match get_plan(cur) {
+                    .Some(plan) => report_reply(op, validate_migration(state, plan), "valid", "invalid"),
+                    .None => reply_error(op, "protocol.plan"),
+                },
+                .None => reply_error(op, "protocol.state"),
+            }
+        },
+        _ => reply_error(op, "protocol.unknown_op"),
+    }
+}

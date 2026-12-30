@@ -1,72 +1,36 @@
-namespace atlas_policy
+namespace atlas.policy
 
-// ATLAS policy daemon: persistent process, versioned JSON-lines protocol (v1).
-// Requests: {"v":1,"op":"ping"|"audit"|"admit"|"verify"|"shutdown", ...}
-// Responses: {"v":1,"ok":bool,"op":str,"violations":[...],"digest":str,...}
-
-pub fn handle(line: str) -> str {
-    let req = std.json.decode<Req>(line) ?? Req { op: "__bad__" }
-    if req.op == "__bad__" {
-        return std.json.encode(Resp { v: 1u64, ok: false, op: "bad_request", error: "malformed json request" })
-    }
-    let op: str = req.op
-    if op == "ping" {
-        return std.json.encode(Resp { v: 1u64, ok: true, op: "ping", digest: "policy-v1" })
-    }
-    if op == "shutdown" {
-        return std.json.encode(Resp { v: 1u64, ok: true, op: "shutdown" })
-    }
-    if op == "audit" {
-        let out = audit(req)
-        let nviol: u64 = out.violations.len()
-        let dg: u64 = out.digest
-        let ck = Checked { hosts: out.hosts, vms: out.vms, tenants: out.tenants, reservations: out.reservations, migrations: out.migrations, violations: nviol }
-        return std.json.encode(Resp { v: 1u64, ok: nviol == 0u64, op: "audit", violations: out.violations, digest: "${dg}", checked: ck })
-    }
-    if op == "admit" {
-        let viols = admit(req)
-        let nviol: u64 = viols.len()
-        let ok: bool = nviol == 0u64
-        let err: str = if ok { "" } else { "admission_rejected" }
-        return std.json.encode(Resp { v: 1u64, ok: ok, op: "admit", violations: viols, error: err })
-    }
-    if op == "verify" {
-        let res = atlas_verify()
-        let st: u64 = res.states
-        let ed: u64 = res.edges
-        let pr: bool = res.proved
-        let nt: str = res.note
-        return std.json.encode(Resp { v: 1u64, ok: pr, op: "verify", proved: pr, states: st, edges: ed, note: nt })
-    }
-    std.json.encode(Resp { v: 1u64, ok: false, op: "unknown", error: "unsupported op '${op}'" })
-}
-
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
-    let go: bool = true
-    while go {
-        let n = std.sys.Stdio.read_in(mut buf)?
-        if n == 0u64 {
-            go = false
-            let rest = (buf.to_str() ?? "").trim()
-            if rest.len() > 0u64 {
-                std.sys.Stdio.write_out("${handle(rest)}\n")?
-            }
+    let pending: str = ""
+    let running = true
+    while running {
+        let n: u64 = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 {
+            running = false
         } else {
-            let s = buf.to_str() ?? ""
-            if s.ends_with("\n") {
-                for line in s.lines() {
-                    let t = line.trim()
-                    if t.len() > 0u64 {
-                        let resp = handle(t)
-                        std.sys.Stdio.write_out("${resp}\n")?
-                        if resp.contains("\"op\":\"shutdown\"") {
-                            go = false
-                        }
+            let chunk: str = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+            buf.clear()
+            pending.push(chunk)
+            let rest: str = pending.clone()
+            pending = ""
+            while true {
+                let idx: u64 = try { rest.find("\n")? } catch { std.NotFound { .. } => rest.len() }
+                if idx >= rest.len() {
+                    pending = rest.clone()
+                    break
+                } else {
+                    let line: str = rest[0..idx].clone()
+                    rest = rest[(idx + 1)..rest.len()].clone()
+                    let trimmed: str = line.trim().clone()
+                    if trimmed.len() > 0 {
+                        let out: str = handle_line(trimmed)
+                        out.push("\n")
+                        std.sys.Stdio.write_out(out)?
                     }
                 }
-                buf.clear()
             }
         }
     }
+    0
 }

@@ -1,10 +1,9 @@
-target/
-allocator/build/
-optimizer/build/
+build/
+build-sanitize/
+core/target/
+policy/target/
+policy/.blood/
 *.o
 *.a
-*.so
-policy/build/
-policy/.blood-db/
+benchmarks/results/*.tmp
 data/
-/tmp/

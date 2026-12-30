@@ -1,123 +1,155 @@
-//! Runtime metrics: counters, latency percentiles and operation rate.
+use std::collections::VecDeque;
+use std::time::Instant;
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-pub fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
-
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct LatencySnapshot {
     pub count: u64,
-    pub p50: u64,
-    pub p95: u64,
-    pub p99: u64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
 }
 
-#[derive(Default)]
-struct LatencyRing {
-    samples: Vec<u64>,
-    pos: usize,
+#[derive(Debug)]
+pub struct RequestMetrics {
+    samples_us: VecDeque<u32>,
+    cap: usize,
     total: u64,
+    started: Instant,
 }
 
-const LAT_CAP: usize = 4096;
-
-impl LatencyRing {
-    fn push(&mut self, v: u64) {
-        if self.samples.len() < LAT_CAP {
-            self.samples.push(v);
-        } else {
-            self.samples[self.pos] = v;
-            self.pos = (self.pos + 1) % LAT_CAP;
-        }
-        self.total += 1;
-    }
-    fn snapshot(&self) -> LatencySnapshot {
-        if self.samples.is_empty() {
-            return LatencySnapshot { count: self.total, p50: 0, p95: 0, p99: 0 };
-        }
-        let mut v = self.samples.clone();
-        v.sort_unstable();
-        let pick = |q: f64| -> u64 {
-            let idx = ((v.len() as f64 - 1.0) * q).round() as usize;
-            v[idx.min(v.len() - 1)]
-        };
-        LatencySnapshot { count: self.total, p50: pick(0.50), p95: pick(0.95), p99: pick(0.99) }
-    }
-}
-
-struct RateWindow {
-    start: Instant,
-    count: u64,
-    window_ops: u64,
-}
-
-impl Default for RateWindow {
+impl Default for RequestMetrics {
     fn default() -> Self {
-        RateWindow { start: Instant::now(), count: 0, window_ops: 0 }
+        Self::new()
     }
 }
 
-#[derive(Default)]
-pub struct Metrics {
-    pub ops_total: AtomicU64,
-    pub ops_rejected: AtomicU64,
-    pub vm_created: AtomicU64,
-    pub vm_deleted: AtomicU64,
-    pub hosts_added: AtomicU64,
-    pub migrations_ok: AtomicU64,
-    pub migrations_failed: AtomicU64,
-    pub reservation_expiries: AtomicU64,
-    pub recoveries: AtomicU64,
-    pub torn_records: AtomicU64,
-    pub policy_failures: AtomicU64,
-    pub wal_commits: AtomicU64,
-    pub snapshots: AtomicU64,
-    lat: Mutex<LatencyRing>,
-    rate: Mutex<RateWindow>,
+impl RequestMetrics {
+    pub fn new() -> Self {
+        Self {
+            samples_us: VecDeque::new(),
+            cap: 50_000,
+            total: 0,
+            started: Instant::now(),
+        }
+    }
+
+    pub fn record(&mut self, latency_us: u64) {
+        self.total += 1;
+        let v = latency_us.min(u32::MAX as u64) as u32;
+        if self.samples_us.len() >= self.cap {
+            self.samples_us.pop_front();
+        }
+        self.samples_us.push_back(v);
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    pub fn elapsed_secs(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    pub fn ops_per_second(&self) -> f64 {
+        let e = self.elapsed_secs();
+        if e <= 1e-9 {
+            self.total as f64
+        } else {
+            self.total as f64 / e
+        }
+    }
+
+    pub fn latency_snapshot(&self) -> LatencySnapshot {
+        if self.samples_us.is_empty() {
+            return LatencySnapshot::default();
+        }
+        let mut v: Vec<u32> = self.samples_us.iter().copied().collect();
+        v.sort_unstable();
+        let n = v.len();
+        let pick = |q: f64| -> f64 {
+            let idx = ((q * n as f64).ceil() as usize).saturating_sub(1).min(n - 1);
+            v[idx] as f64 / 1000.0
+        };
+        LatencySnapshot {
+            count: self.total,
+            p50_ms: pick(0.50),
+            p95_ms: pick(0.95),
+            p99_ms: pick(0.99),
+            max_ms: v[n - 1] as f64 / 1000.0,
+        }
+    }
+
+    pub fn sample_count(&self) -> usize {
+        self.samples_us.len()
+    }
 }
 
-impl Metrics {
-    pub fn new() -> Metrics {
-        Metrics {
-            rate: Mutex::new(RateWindow { start: Instant::now(), count: 0, window_ops: 0 }),
-            ..Default::default()
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn histogram_empty_defaults() {
+        let m = RequestMetrics::new();
+        let s = m.latency_snapshot();
+        assert_eq!(s.count, 0);
+        assert_eq!(s.p50_ms, 0.0);
     }
 
-    pub fn observe(&self, latency_us: u64) {
-        self.ops_total.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut g) = self.lat.lock() {
-            g.push(latency_us);
+    #[test]
+    fn histogram_percentiles_ordered() {
+        let mut m = RequestMetrics::new();
+        for i in 1..=1000u64 {
+            m.record(i);
         }
-        if let Ok(mut r) = self.rate.lock() {
-            r.count += 1;
-            r.window_ops += 1;
-        }
+        let s = m.latency_snapshot();
+        assert_eq!(s.count, 1000);
+        assert!((s.p50_ms - 0.5).abs() < 0.001);
+        assert!((s.p95_ms - 0.95).abs() < 0.001);
+        assert!((s.p99_ms - 0.99).abs() < 0.001);
+        assert!((s.max_ms - 1.0).abs() < 0.001);
     }
 
-    pub fn latency(&self) -> LatencySnapshot {
-        match self.lat.lock() {
-            Ok(g) => g.snapshot(),
-            Err(_) => LatencySnapshot::default(),
+    #[test]
+    fn histogram_constant_samples() {
+        let mut m = RequestMetrics::new();
+        for _ in 0..50 {
+            m.record(2500);
         }
+        let s = m.latency_snapshot();
+        assert!((s.p50_ms - 2.5).abs() < 1e-9);
+        assert!((s.p99_ms - 2.5).abs() < 1e-9);
+        assert_eq!(s.count, 50);
     }
 
-    /// Operations per second over the current process lifetime.
-    pub fn ops_per_sec(&self) -> f64 {
-        match self.rate.lock() {
-            Ok(r) => {
-                let secs = r.start.elapsed().as_secs_f64();
-                if secs <= 0.0 {
-                    0.0
-                } else {
-                    r.count as f64 / secs
-                }
-            }
-            Err(_) => 0.0,
+    #[test]
+    fn histogram_ring_cap_bounds_memory() {
+        let mut m = RequestMetrics::new();
+        for i in 0..120_000u64 {
+            m.record(i % 1000);
         }
+        assert_eq!(m.sample_count(), m.cap);
+        assert_eq!(m.total(), 120_000);
+        assert!(m.latency_snapshot().p50_ms <= 1.0);
+    }
+
+    #[test]
+    fn ops_per_second_starts_positive() {
+        let mut m = RequestMetrics::new();
+        for _ in 0..10 {
+            m.record(100);
+        }
+        assert!(m.ops_per_second() > 0.0);
+        assert!(m.elapsed_secs() >= 0.0);
+    }
+
+    #[test]
+    fn latency_u64_saturates_safely() {
+        let mut m = RequestMetrics::new();
+        m.record(u64::MAX);
+        let s = m.latency_snapshot();
+        assert!(s.max_ms > 1_000_000.0);
+        assert!(s.max_ms.is_finite());
     }
 }

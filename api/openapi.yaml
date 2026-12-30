@@ -1,0 +1,588 @@
+openapi: 3.0.3
+info:
+  title: ATLAS Engine API
+  version: 0.1.0
+  description: Local cluster management, optimization and observability API. Binds only to loopback (default 127.0.0.1:9080).
+servers:
+  - url: http://127.0.0.1:9080
+paths:
+  /health:
+    get:
+      summary: Liveness and policy status
+      responses:
+        "200":
+          description: Service healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+  /metrics:
+    get:
+      summary: Observability metrics
+      description: Includes latency_ms p50/p95/p99/max, ops_per_second, requests_total, vms, hosts, active_hosts, fragmentation, utilization, pending_reservations, reservations_expired, migrations, rejected_operations, failures, recoveries, wal_lsn, policy_enabled.
+      responses:
+        "200":
+          description: Current metrics
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  /hosts:
+    get:
+      summary: List hosts
+      responses:
+        "200":
+          description: Host list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  hosts:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Host"
+                  count:
+                    type: integer
+    post:
+      summary: Register host
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Host"
+      responses:
+        "201":
+          description: Created host
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  host:
+                    $ref: "#/components/schemas/Host"
+        "400":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /hosts/{id}:
+    get:
+      summary: Get host by id
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Host
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  host:
+                    $ref: "#/components/schemas/Host"
+        "404":
+          $ref: "#/components/responses/Error"
+    delete:
+      summary: Remove idle host
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Removal result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  removed:
+                    type: boolean
+                  host_id:
+                    type: integer
+        "409":
+          $ref: "#/components/responses/Error"
+  /vms:
+    get:
+      summary: List VMs
+      responses:
+        "200":
+          description: VM list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vms:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Vm"
+                  count:
+                    type: integer
+    post:
+      summary: Create and place a VM
+      description: Accepts X-Idempotency-Key header. Same key + payload replays stored response without duplicate effects; same key + different payload returns 409.
+      parameters:
+        - in: header
+          name: X-Idempotency-Key
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VmCreateRequest"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmOutcome"
+        "200":
+          description: Idempotent replay / existing VM
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VmOutcome"
+        "400":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /vms/{id}:
+    get:
+      summary: Get VM by id
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: VM
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vm:
+                    $ref: "#/components/schemas/Vm"
+        "404":
+          $ref: "#/components/responses/Error"
+    delete:
+      summary: Destroy VM (idempotent)
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Delete outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted:
+                    type: boolean
+                  vm_id:
+                    type: integer
+  /vms/{id}/migrate:
+    post:
+      summary: Simulated migration with explicit phases
+      description: PREPARE -> RESERVE -> TRANSFER -> COMMIT -> CLEANUP. Optional inject_fault simulates a fault at one phase; returns 500 with error fault_injected while state remains recoverable/consistent.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to_host_id]
+              properties:
+                to_host_id:
+                  type: integer
+                inject_fault:
+                  type: string
+                  enum: [prepare, reserve, transfer, commit, cleanup]
+      responses:
+        "200":
+          description: Migration result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  migration:
+                    type: object
+                    properties:
+                      vm_id: { type: integer }
+                      from_host_id: { type: integer }
+                      to_host_id: { type: integer }
+                      tx_id: { type: integer }
+                      already_there: { type: boolean }
+                      cleanup_deferred: { type: boolean }
+                  vm:
+                    $ref: "#/components/schemas/Vm"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+  /cluster/optimize:
+    post:
+      summary: Run C++ optimizer and validate plan via Blood
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                strategy:
+                  type: string
+                  enum: [ffd, bfd, weighted, sa, exact]
+                apply:
+                  type: boolean
+                seed: { type: integer }
+                max_iters: { type: integer }
+                threads: { type: integer, maximum: 12 }
+                sa_restarts: { type: integer }
+      responses:
+        "200":
+          description: Plan, metrics and Blood validation
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  strategy: { type: string }
+                  metrics:
+                    type: object
+                    additionalProperties: true
+                  plan:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        vm_id: { type: integer }
+                        current_host_id: { type: integer }
+                        target_host_id: { type: integer }
+                        action: { type: string }
+                  blood:
+                    nullable: true
+                    $ref: "#/components/schemas/PolicyReply"
+                  applied: { type: integer }
+                  apply_errors:
+                    type: array
+                    items: { type: string }
+        "400":
+          $ref: "#/components/responses/Error"
+  /cluster/validate:
+    post:
+      summary: Independent validation/audit by Blood policy engine
+      responses:
+        "200":
+          description: Validation report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PolicyReply"
+  /cluster/audit:
+    post:
+      summary: Independent consistency audit against reported counters
+      responses:
+        "200":
+          description: Audit report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PolicyReply"
+  /cluster/snapshot:
+    post:
+      summary: Write atomic checksummed snapshot
+      responses:
+        "200":
+          description: Snapshot descriptor
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  snapshot:
+                    type: object
+                    properties:
+                      lsn: { type: integer }
+                      checksum: { type: integer }
+                      size: { type: integer }
+                      path: { type: string }
+  /events:
+    get:
+      summary: Query event stream
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer }
+        - in: query
+          name: after_id
+          schema: { type: integer }
+      responses:
+        "200":
+          description: Events page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Event"
+                  count: { type: integer }
+                  total: { type: integer }
+  /quotas:
+    get:
+      summary: List tenant quotas
+      responses:
+        "200":
+          description: Quotas
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  quotas:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Quota"
+                  count: { type: integer }
+    post:
+      summary: Set tenant quota
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Quota"
+      responses:
+        "201":
+          description: Saved quota
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  quota:
+                    $ref: "#/components/schemas/Quota"
+        "400":
+          $ref: "#/components/responses/Error"
+  /reservations:
+    get:
+      summary: List pending reservations
+      responses:
+        "200":
+          description: Reservations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reservations:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Reservation"
+                  count: { type: integer }
+    post:
+      summary: Create temporary reservation (allocated in C buddy allocator)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [host_id, vcpu, ram_mb]
+              properties:
+                host_id: { type: integer }
+                vcpu: { type: integer }
+                ram_mb: { type: integer }
+                storage_gb: { type: integer }
+                net_mbps: { type: integer }
+                gpu: { type: integer }
+                vram_mb: { type: integer }
+                overcommit: { oneOf: [{type: string}, {type: integer}] }
+                vm_id: { type: integer }
+                ttl_ms: { type: integer }
+      responses:
+        "201":
+          description: Created reservation
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reservation:
+                    $ref: "#/components/schemas/Reservation"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /reservations/{id}:
+    delete:
+      summary: Release reservation (idempotent)
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Release result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  released: { type: boolean }
+                  reservation_id: { type: integer }
+components:
+  parameters:
+    Id:
+      in: path
+      name: id
+      required: true
+      schema:
+        type: integer
+  responses:
+    Error:
+      description: Error response
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error: { type: string }
+              message: { type: string }
+              ok: { type: boolean }
+  schemas:
+    Health:
+      type: object
+      properties:
+        status: { type: string }
+        version: { type: string }
+        uptime_seconds: { type: number }
+        policy_enabled: { type: boolean }
+        policy_binary: { type: string, nullable: true }
+    Host:
+      type: object
+      required: [threads, ram_mb]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        physical_cpus: { type: integer }
+        threads: { type: integer }
+        ram_mb: { type: integer }
+        storage_gb: { type: integer }
+        net_mbps: { type: integer }
+        numa_nodes:
+          type: array
+          items:
+            type: object
+            properties:
+              node_id: { type: integer }
+              cpus: { type: integer }
+              memory_mb: { type: integer }
+        gpu_count: { type: integer }
+        vram_mb: { type: integer }
+        failure_domain: { type: integer }
+        state: { type: string, enum: [online, draining, offline] }
+        idle_watts: { type: number }
+        peak_watts: { type: number }
+    VmCreateRequest:
+      type: object
+      required: [tenant, vcpu, ram_mb]
+      properties:
+        id: { type: integer }
+        tenant: { type: string }
+        priority: { type: integer, minimum: 0, maximum: 3 }
+        vcpu: { type: integer, minimum: 1 }
+        vcpu_min: { type: integer }
+        ram_mb: { type: integer, minimum: 1 }
+        ram_min_mb: { type: integer }
+        storage_gb: { type: integer }
+        net_mbps: { type: integer }
+        gpu: { type: integer }
+        vram_mb: { type: integer }
+        overcommit: { oneOf: [{type: string, enum: [none, conservative, aggressive]}, {type: integer, minimum: 0, maximum: 2}] }
+        numa_strict: { type: boolean }
+        numa_node: { type: integer, minimum: 0 }
+        affinity:
+          type: array
+          items: { type: integer }
+        anti_affinity:
+          type: array
+          items: { type: integer }
+        host_id: { type: integer }
+    Vm:
+      allOf:
+        - $ref: "#/components/schemas/VmCreateRequest"
+        - type: object
+          properties:
+            state: { type: string }
+            alloc_id: { type: integer, nullable: true }
+            created_at_ms: { type: integer }
+            history:
+              type: array
+              items:
+                type: object
+                additionalProperties: true
+    VmOutcome:
+      type: object
+      properties:
+        vm:
+          $ref: "#/components/schemas/Vm"
+        created: { type: boolean }
+        replayed: { type: boolean }
+    Quota:
+      type: object
+      required: [tenant]
+      properties:
+        tenant: { type: string }
+        max_vms: { type: integer }
+        max_vcpu: { type: integer }
+        max_ram_mb: { type: integer }
+        max_storage_gb: { type: integer }
+        max_gpu: { type: integer }
+    Reservation:
+      type: object
+      properties:
+        id: { type: integer }
+        vm_id: { type: integer }
+        host_id: { type: integer }
+        vcpu: { type: integer }
+        ram_mb: { type: integer }
+        storage_gb: { type: integer }
+        net_mbps: { type: integer }
+        gpu: { type: integer }
+        vram_mb: { type: integer }
+        overcommit: { type: string }
+        kind: { type: string }
+        created_at_ms: { type: integer }
+        expires_at_ms: { type: integer }
+        alloc_id: { type: integer }
+        alloc_reserved: { type: boolean }
+    Event:
+      type: object
+      properties:
+        id: { type: integer }
+        ts_ms: { type: integer }
+        kind: { type: string }
+        detail: { type: string }
+    PolicyReply:
+      type: object
+      properties:
+        v: { type: integer }
+        op: { type: string }
+        ok: { type: boolean }
+        verdict: { type: string }
+        reasons:
+          type: array
+          items: { type: string }
+        checks: { type: integer }
+        mismatches: { type: integer }

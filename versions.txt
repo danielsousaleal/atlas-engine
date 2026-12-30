@@ -1,0 +1,15 @@
+captured_at=2026-12-30T18:33:16Z
+os="Ubuntu 26.04.1 LTS"
+kernel=6.18.33.2-microsoft-standard-WSL2
+cpu_threads=12
+rustc=rustc 1.97.1 (8bab26f4f 2026-07-14)
+cargo=cargo 1.97.1 (c980f4866 2026-06-30)
+rustfmt=rustfmt 1.9.0-stable (8bab26f4f6 2026-07-14)
+clippy=clippy 0.1.97 (8bab26f4f6 2026-07-14)
+gcc=gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+gxx=g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+clang=Ubuntu clang version 21.1.8 (6ubuntu1)
+cmake=cmake version 4.2.3
+ninja=1.13.2
+blood=blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)
+memory=15Gi

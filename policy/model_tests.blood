@@ -1,63 +1,145 @@
-namespace atlas_policy.tests
+namespace atlas.policy
 
-test "the reduced atlas model proves every invariant exhaustively" {
-    let sp = verify.spec<atlas_policy.AtlasModel, atlas_policy.AtlasState, atlas_policy.AtlasAct>(atlas_policy.AtlasModel {})
-    let found = sp.try_explore(.{ name: "atlas-core" })
-    let assert .Proved { stats: .Graph { states, edges, .. } } = found.verdict
-    assert states > 0u64
-    assert edges > states
+priv fn bfs_opts(name: str) -> verify.ExploreOptions {
+    .{ name: name.clone(), max_states: Option.Some(500000), deadlock: false }
 }
 
-test "the deliberately broken model is caught by the checker and by the mutation gate" {
-    let found = verify.spec<atlas_policy.BrokenModel2, atlas_policy.AtlasState, atlas_policy.AtlasAct>(atlas_policy.BrokenModel2 {}).try_explore(.{ name: "atlas-broken" })
-    let proof = found.verdict
-    assert proof is verify.Proof.Violated { .. }
-    verify.breaks("atlas-broken", proof.clone(), .{}).assert_caught()
-    let assert .Violated { .. } = proof
-}
-
-test "a sound model survives the mutation gate" {
-    let found = verify.spec<atlas_policy.AtlasModel, atlas_policy.AtlasState, atlas_policy.AtlasAct>(atlas_policy.AtlasModel {}).try_explore(.{ name: "atlas-core" })
-    let verdict = verify.breaks("atlas-sound", found.verdict, .{})
-    assert match verdict {
-        verify.BreakVerdict.Survived { kind, .. } => kind is verify.SurvivedKind.Proved,
-        _ => false,
+test "migration model proved within documented bounds" {
+    let sp = verify.spec<MigModel, MigState, MigAct>(MigModel { bug: .None })
+    let res = sp.try_explore(bfs_opts("atlas-migration"))
+    match res.verdict {
+        .Proved { stats } => {
+            match stats {
+                .Graph { states, edges, .. } => {
+                    assert states > 0 && edges > 0
+                    assert states < 500000
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
     }
 }
 
-test "state helpers keep host usage consistent" {
-    let s = atlas_policy.AtlasState { v0: atlas_policy.VM_H0, v1: atlas_policy.VM_RES_H1, v2: atlas_policy.VM_ABSENT }
-    assert atlas_policy.usage(s, 0u8) == 2u64
-    assert atlas_policy.usage(s, 1u8) == 1u64
-    assert atlas_policy.present_count(s) == 2u64
-    let moved = atlas_policy.with_code(s, 1u8, atlas_policy.VM_H1)
-    assert atlas_policy.usage(moved, 0u8) == 1u64
-    assert atlas_policy.usage(moved, 1u8) == 1u64
+test "admission model proved within documented bounds" {
+    let sp = verify.spec<AdmModel, AdmState, AdmAct>(AdmModel { bug: .None })
+    let res = sp.try_explore(bfs_opts("atlas-admission"))
+    match res.verdict {
+        .Proved { stats } => {
+            match stats {
+                .Graph { states, edges, .. } => {
+                    assert states > 0 && edges > 0
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
 }
 
-test "illegal transitions are rejected without changing the state" {
-    let s = atlas_policy.AtlasState { v0: atlas_policy.VM_ABSENT, v1: atlas_policy.VM_ABSENT, v2: atlas_policy.VM_ABSENT }
-    assert atlas_policy.atlas_step(s, atlas_policy.AtlasAct.DeleteVm { which: 0u8 }) is Option.None
-    assert atlas_policy.atlas_step(s, atlas_policy.AtlasAct.Commit { which: 0u8 }) is Option.None
-    assert atlas_policy.atlas_step(s, atlas_policy.AtlasAct.Cleanup { which: 0u8 }) is Option.None
-    assert atlas_policy.atlas_step(s, atlas_policy.AtlasAct.Abort { which: 0u8 }) is Option.None
-    assert atlas_policy.atlas_step(s, atlas_policy.AtlasAct.Reserve { which: 0u8, to: 1u8 }) is Option.None
-    assert atlas_policy.atlas_step(s, atlas_policy.AtlasAct.RejectedNoop) is Option.None
-    let two = atlas_policy.AtlasState { v0: atlas_policy.VM_H0, v1: atlas_policy.VM_H1, v2: atlas_policy.VM_ABSENT }
-    assert atlas_policy.atlas_step(two, atlas_policy.AtlasAct.CreateVm { which: 2u8, host: 0u8 }) is Option.None
-    let full = atlas_policy.AtlasState { v0: atlas_policy.VM_H0, v1: atlas_policy.VM_H0, v2: atlas_policy.VM_ABSENT }
-    assert atlas_policy.atlas_step(full, atlas_policy.AtlasAct.Reserve { which: 0u8, to: 1u8 }) is Option.Some { value: atlas_policy.AtlasState { v0: atlas_policy.VM_RES_H1, v1: atlas_policy.VM_H0, v2: atlas_policy.VM_ABSENT } }
-    assert atlas_policy.usage(atlas_policy.AtlasState { v0: atlas_policy.VM_RES_H1, v1: atlas_policy.VM_H0, v2: atlas_policy.VM_ABSENT }, 1u8) == 1u64
+test "mutant double active commit is detected" {
+    let sp = verify.spec<MigModel, MigState, MigAct>(MigModel { bug: .DoubleActiveCommit })
+    let res = sp.try_explore(bfs_opts("atlas-migration-mutant-double"))
+    let proof = res.verdict
+    let bv = verify.breaks("double_active_commit", proof, .{
+        op: Option.Some("migration"),
+        kind: Option.Some(verify.FailureKind.Custom("vm.double_active".clone())),
+    })
+    match bv {
+        .Caught { id, .. } => assert id.op == "migration",
+        _ => assert false,
+    }
 }
 
-test "a committed migration keeps the source reservation until cleanup" {
-    let reserved = atlas_policy.AtlasState { v0: atlas_policy.VM_RES_H1, v1: atlas_policy.VM_ABSENT, v2: atlas_policy.VM_ABSENT }
-    let committed = atlas_policy.atlas_step(reserved, atlas_policy.AtlasAct.Commit { which: 0u8 }) ?? reserved
-    assert committed.v0 == atlas_policy.VM_COM_H1
-    assert atlas_policy.usage(committed, 0u8) == 1u64
-    assert atlas_policy.usage(committed, 1u8) == 1u64
-    let cleaned = atlas_policy.atlas_step(committed, atlas_policy.AtlasAct.Cleanup { which: 0u8 }) ?? committed
-    assert cleaned.v0 == atlas_policy.VM_H1
-    assert atlas_policy.usage(cleaned, 0u8) == 0u64
-    assert atlas_policy.usage(cleaned, 1u8) == 1u64
+test "mutant lose vm on abort is detected" {
+    let sp = verify.spec<MigModel, MigState, MigAct>(MigModel { bug: .LoseVmOnAbort })
+    let res = sp.try_explore(bfs_opts("atlas-migration-mutant-abort"))
+    let proof = res.verdict
+    let bv = verify.breaks("lose_vm_on_abort", proof, .{
+        op: Option.Some("migration"),
+        kind: Option.Some(verify.FailureKind.Custom("vm.lost".clone())),
+    })
+    match bv {
+        .Caught { id, .. } => assert id.op == "migration",
+        _ => assert false,
+    }
+}
+
+test "mutant leak reservation after commit is detected" {
+    let sp = verify.spec<MigModel, MigState, MigAct>(MigModel { bug: .LeakReservationAfterCommit })
+    let res = sp.try_explore(bfs_opts("atlas-migration-mutant-leak"))
+    let proof = res.verdict
+    let bv = verify.breaks("leak_reservation_after_commit", proof, .{
+        op: Option.Some("migration"),
+        kind: Option.Some(verify.FailureKind.Custom("reservation.held_after_commit".clone())),
+    })
+    match bv {
+        .Caught { id, .. } => assert id.op == "migration",
+        _ => assert false,
+    }
+}
+
+test "mutant lose vm on recover is detected" {
+    let sp = verify.spec<MigModel, MigState, MigAct>(MigModel { bug: .LoseVmOnRecover })
+    let res = sp.try_explore(bfs_opts("atlas-migration-mutant-recover"))
+    let proof = res.verdict
+    let bv = verify.breaks("lose_vm_on_recover", proof, .{
+        op: Option.Some("migration"),
+        kind: Option.Some(verify.FailureKind.Custom("vm.lost".clone())),
+    })
+    match bv {
+        .Caught { id, .. } => assert id.op == "migration",
+        _ => assert false,
+    }
+}
+
+test "mutant duplicate idempotent effects is detected" {
+    let sp = verify.spec<AdmModel, AdmState, AdmAct>(AdmModel { bug: .DuplicateIdempotent })
+    let res = sp.try_explore(bfs_opts("atlas-admission-mutant-idem"))
+    let proof = res.verdict
+    let bv = verify.breaks("duplicate_idempotent", proof, .{
+        op: Option.Some("admission"),
+        kind: Option.Some(verify.FailureKind.Custom("quota_or_idempotent.duplicate_effects".clone())),
+    })
+    match bv {
+        .Caught { id, .. } => assert id.op == "admission",
+        _ => assert false,
+    }
+}
+
+test "mutant rejected operation changes state is detected" {
+    let sp = verify.spec<AdmModel, AdmState, AdmAct>(AdmModel { bug: .AllowOverQuota })
+    let res = sp.try_explore(bfs_opts("atlas-admission-mutant-reject"))
+    let proof = res.verdict
+    let bv = verify.breaks("allow_over_quota", proof, .{
+        op: Option.Some("admission"),
+        kind: Option.Some(verify.FailureKind.Custom("rejected.state_changed".clone())),
+    })
+    match bv {
+        .Caught { id, .. } => assert id.op == "admission",
+        _ => assert false,
+    }
+}
+
+priv fn mc_state(v0: u8, r0: u8, p0: u8, ex0: bool) -> MigState {
+    MigState { v0, r0, p0, ex0, v1: 0, r1: 0, p1: 0, ex1: false }
+}
+
+test "migration model transitions preserve invariants on trace" {
+    let m = MigModel { bug: .None }
+    let s0 = mc_state(0, 0, 0, false)
+    let s1 = mig_step(m, s0, MigAct { kind: 0, which: 0 }) ?? s0
+    assert s1.ex0 && s1.v0 == 1
+    let s2 = mig_step(m, s1, MigAct { kind: 2, which: 0 }) ?? s1
+    assert s2.p0 == 1 && s2.v0 == 1
+    let s3 = mig_step(m, s2, MigAct { kind: 3, which: 0 }) ?? s2
+    assert s3.p0 == 2 && s3.r0 == 2 && s3.v0 == 1
+    let s4 = mig_step(m, s3, MigAct { kind: 4, which: 0 }) ?? s3
+    assert s4.p0 == 3
+    let s5 = mig_step(m, s4, MigAct { kind: 5, which: 0 }) ?? s4
+    assert s5.p0 == 4 && s5.v0 == 2 && s5.r0 == 0
+    let s6 = mig_step(m, s5, MigAct { kind: 6, which: 0 }) ?? s5
+    assert s6.p0 == 0 && s6.v0 == 2
+    let bad = mig_step(m, s6, MigAct { kind: 2, which: 0 }) ?? s6
+    assert bad.p0 == 1
 }
